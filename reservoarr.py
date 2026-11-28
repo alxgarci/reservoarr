@@ -138,8 +138,11 @@ REWIND_HOLD_MAX_BYTES = 48 * 1024 * 1024                        # bounded pendin
 REWIND_RESERVE_S = 10.0                                         # fail open before starving the player
 REWIND_REARM_S = 20.0                                           # resume watching only after cushion recovers
 REWIND_REARM_PROGRESS_S = 2.0                                   # require a stable fresh PCR clock
-REWIND_HOLD_MARGIN_S = 2.0                                      # leave room beyond the overlap and reserve
-REWIND_LOG_INTERVAL_S = 15.0                                   # enabled-gate heartbeat
+REWIND_HOLD_MARGIN_S = 2.0                                      # minimum cushion above the fail-open reserve
+REWIND_MIN_CUSHION_S = max(
+    REWIND_RESERVE_S + REWIND_HOLD_MARGIN_S,
+    float(os.getenv("RESV_REWIND_MIN_CUSHION_S", "15")),
+)                                                                    # entry threshold independent of overlap size
 REWIND_LOG_PROGRESS_BYTES = 1024 * 1024                        # detail while a hold is active
 TS_WRAP_S = (1 << 33) / 90000.0                                       # PCR base wraps every ~26.5h
 VIDEO_STREAM_TYPES = frozenset({0x01, 0x02, 0x10, 0x1B, 0x24, 0x42, 0xEA})
@@ -1087,6 +1090,7 @@ class RewindSkip:
     def __init__(self, parser, reservoir):
         self.parser = parser
         self.reservoir = reservoir
+        self.events_total = 0
         self.on_reconnect()
 
     def on_reconnect(self, announce=False):
@@ -1100,29 +1104,27 @@ class RewindSkip:
         self.hold_started = None
         self.progress_reported = 0
         self.seen_bytes = self.scanned_packets = self.scanned_pcr = 0
-        self.last_status_at = time.monotonic() if REWIND_SKIP else 0.0
         self.no_sync_logged = False
         if announce and REWIND_SKIP:
             self._trace(f"connection armed; awaiting PCR lock; eligible backward jump >0.5s "
                         f"and <= {REWIND_MAX_BACK_S:.0f}s without discontinuity flag; "
                         f"hold limit={REWIND_HOLD_MAX_BYTES / 1e6:.1f}MB, "
-                        f"reserve={REWIND_RESERVE_S:.0f}s")
+                        f"reserve={REWIND_RESERVE_S:.0f}s "
+                        f"min_start_cushion={REWIND_MIN_CUSHION_S:.1f}s")
 
     def _trace(self, message):
+        self.events_total += 1
         log(f"rewind in connection: {message}", stderr=False)
 
-    def _heartbeat(self):
-        now = time.monotonic()
-        if now - self.last_status_at < REWIND_LOG_INTERVAL_S:
-            return
+    def stats(self):
+        """One compact snapshot for the ordinary 15-second telemetry line."""
         state = "cooldown" if self.bypass else (
             "holding" if self.seam is not None else "watching")
-        self._trace(f"status={state} input={self.seen_bytes / 1e6:.1f}MB "
-                    f"scanned_packets={self.scanned_packets} PCRs={self.scanned_pcr} "
-                    f"pid={self.pcr_pid if self.pcr_pid is not None else '-'} "
-                    f"last_pcr={self.last_pcr if self.last_pcr is not None else '-'} "
-                    f"held={len(self.held) / 1e6:.1f}MB cushion={self._cushion_s():.1f}s")
-        self.last_status_at = now
+        return (f" rewind_state={state} rewind_input={self.seen_bytes / 1e6:.1f}MB "
+                f"rewind_packets={self.scanned_packets} rewind_pcrs={self.scanned_pcr} "
+                f"rewind_pid={self.pcr_pid if self.pcr_pid is not None else -1} "
+                f"rewind_last_pcr={self.last_pcr if self.last_pcr is not None else -1:.3f} "
+                f"rewind_held={len(self.held) / 1e6:.1f}MB rewind_events={self.events_total}")
 
     def discard_held(self):
         """A flushing reconnect also discards any pending overlap."""
@@ -1262,7 +1264,6 @@ class RewindSkip:
             return data
         if not already_counted:
             self.seen_bytes += len(data)
-        self._heartbeat()
         if self.bypass:
             return self._feed_cooldown(data)
         if self.seam is not None:
@@ -1299,11 +1300,10 @@ class RewindSkip:
                     raw = pcr - self.last_pcr
                     if not disc and -REWIND_MAX_BACK_S <= raw < -0.5:
                         cushion = self._cushion_s()
-                        needed = REWIND_RESERVE_S - raw + REWIND_HOLD_MARGIN_S
-                        if cushion < needed:
+                        if cushion <= REWIND_MIN_CUSHION_S:
                             self._trace(f"PCR overlap passed through without hold: "
                                         f"back={-raw:.1f}s cushion={cushion:.1f}s "
-                                        f"required={needed:.1f}s to preserve safety reserve")
+                                        f"minimum_start_cushion={REWIND_MIN_CUSHION_S:.1f}s")
                             self.last_pcr = pcr
                             self.reject_run = 0
                             i += 188
@@ -2204,6 +2204,7 @@ class Stream:
         p, res = self.parser, self.reservoir
         src = "pcr" if level.cush_pcr is not None else "byte"
         vholes, aholes = p.take_holes_pct()
+        rewind_stats = self.upstream.rewind.stats() if REWIND_SKIP else ""
         log(f"cushion={level.cush:.0f}s({src}) buf={res.bytes / 1e6:.1f}MB "
             f"out={orate * 8 / 1e6:.2f}Mbps in={res.in_rate() * 8 / 1e6:.2f}Mbps "
             f"crate={(level.crate or 0) * 8 / 1e6:.2f}Mbps in_total={res.in_total / 1e6:.0f}MB "
@@ -2211,7 +2212,7 @@ class Stream:
             f"pcrrej={p.pcr_rejects} disc={p.pcr_disc} sync={p.sync_losses} "
             f"pcr_back={p.pcr_back} vholes={vholes}% aholes={aholes}% "
             f"dry={res.take_dry(max(DRY_SPELL_MIN_S, 2 * p.chunk_s())):.1f}s "
-            f"maxgap={self.upstream.take_max_gap():.1f}s",
+            f"maxgap={self.upstream.take_max_gap():.1f}s{rewind_stats}",
             stderr=False)
         detail = self.detector.window(p.cc_errors, p.sync_losses, res.in_total)
         if detail:
@@ -2234,8 +2235,8 @@ def main():
     if AUDIO_TRACK_FORCED and AUDIO_START_ERRORS:
         log(f"RESV_AUDIO_TRACK={AUDIO_TRACK} is forced; automatic startup audio selection ignored")
     if REWIND_SKIP:
-        log("in-connection rewind skip enabled; detailed PCR gate telemetry in delaybuf.log "
-            "every 15s and on each candidate, hold progress, skip or pass-through")
+        log("in-connection rewind skip enabled; periodic counters join the cushion line "
+            "every 15s; PCR candidates, hold progress, skips and pass-throughs are logged separately")
     announce_audio_codec()
     announce_audio_track()
     Stream(URL, UA).run()

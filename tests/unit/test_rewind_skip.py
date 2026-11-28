@@ -58,6 +58,34 @@ def test_small_overlap_drops_only_prefix_and_keeps_same_burst_suffix(
     assert "forwarded=" in journal
 
 
+def test_overlap_uses_fixed_cushion_threshold_instead_of_overlap_length(resv, stream, tmp_path):
+    resv.REWIND_SKIP = True
+    resv.REWIND_MIN_CUSHION_S = 15.0
+    stream.upstream.rewind._cushion_s = lambda: 31.7
+    normal = span(100, 140)
+    replay = span(119.9, 142)
+    first_new = replay.index(packet(140.1))
+    feed(stream, normal)
+    feed(stream, replay)
+    assert output(stream) == normal + replay[first_new:]
+    journal = (tmp_path / "delaybuf.log").read_text()
+    assert "holding 20.1s PCR overlap" in journal
+    assert "skipped 20.1s" in journal
+
+
+@pytest.mark.parametrize("cushion", [14.9, 15.0])
+def test_overlap_at_or_below_fixed_cushion_threshold_passes_through(
+        resv, stream, tmp_path, cushion):
+    resv.REWIND_SKIP = True
+    resv.REWIND_MIN_CUSHION_S = 15.0
+    stream.upstream.rewind._cushion_s = lambda: cushion
+    incoming = span(100, 140) + span(119.9, 142)
+    feed(stream, incoming)
+    assert output(stream) == incoming
+    journal = (tmp_path / "delaybuf.log").read_text()
+    assert "minimum_start_cushion=15.0s" in journal
+
+
 def test_remote_epoch_is_passed_through(resv, stream, tmp_path):
     resv.REWIND_SKIP = True
     normal, reset = span(360, 387), span(0, 2)
@@ -105,22 +133,26 @@ def test_unresolved_overlap_fails_open_at_reserve(resv, stream, tmp_path):
     assert "filter rearmed in same connection" in (tmp_path / "delaybuf.log").read_text()
 
 
-def test_enabled_heartbeat_explains_idle_and_bypassed_states(resv, stream, tmp_path):
+def test_rewind_stats_join_periodic_report_without_separate_heartbeat(resv, stream, tmp_path):
     resv.REWIND_SKIP = True
     rewind = stream.upstream.rewind
     rewind.on_reconnect(announce=True)
     feed(stream, span(100, 101))
-    rewind.last_status_at -= 16
     feed(stream, span(101.1, 102))
-    journal = (tmp_path / "delaybuf.log").read_text()
-    assert "connection armed; awaiting PCR lock" in journal
-    assert "PCR lock pid=256 first_pcr=100.000" in journal
-    assert "status=watching" in journal
-    assert "scanned_packets=" in journal
+    level = resv.Pacer(stream.parser, stream.reservoir).measure(0)
+    stream.report(level, 0)
+    lines = (tmp_path / "delaybuf.log").read_text().splitlines()
+    assert any("connection armed; awaiting PCR lock" in line for line in lines)
+    assert any("PCR lock pid=256 first_pcr=100.000" in line for line in lines)
+    stats = [line for line in lines if "cushion=" in line and "maxgap=" in line]
+    assert len(stats) == 1
+    assert "rewind_state=watching" in stats[0]
+    assert "rewind_packets=" in stats[0]
+    assert "rewind_held=0.0MB" in stats[0]
+    assert "rewind_events=" in stats[0]
+    assert not any("rewind in connection: status=" in line for line in lines)
     rewind.bypass = True
-    rewind.last_status_at -= 16
-    feed(stream, span(102.1, 103))
-    assert "status=cooldown" in (tmp_path / "delaybuf.log").read_text()
+    assert "rewind_state=cooldown" in rewind.stats()
 
 
 def test_fail_open_rearms_on_recovered_cushion_and_new_pcr_progress(resv, stream, tmp_path):
