@@ -133,7 +133,7 @@ TS_SEAM_REPAIR = os.getenv("RESV_TS_SEAM_REPAIR", "0") == "1"
 REPLAY_HOLD_BYTES = 1024 * 1024
 REPLAY_MIN_CUSHION_S = 3.0
 REPLAY_STEP_MAX_S = 10.0
-REWIND_MAX_BACK_S = 40.0                                         # only the observed small PCR overlaps
+REWIND_MAX_BACK_S = 100.0                                        # largest backward PCR jump eligible for a hold
 REWIND_HOLD_MAX_BYTES = 48 * 1024 * 1024                        # bounded pending data; no new env option
 REWIND_RESERVE_S = 10.0                                         # fail open before starving the player
 REWIND_REARM_S = 20.0                                           # resume watching only after cushion recovers
@@ -1325,10 +1325,10 @@ class RewindSkip:
                     if disc or raw < -REWIND_MAX_BACK_S:
                         # Flagged discontinuities and remote epochs are outside
                         # this gate; leave their handling to the parser/ffmpeg.
+                        reason = "source flag" if disc else f"beyond {REWIND_MAX_BACK_S:g}s gate"
                         self._trace(f"PCR jump ignored: raw={raw:.3f}s "
                                     f"last={self.last_pcr:.3f} current={pcr:.3f} "
-                                    f"discontinuity={int(disc)} reason="
-                                    f"{'source flag' if disc else 'beyond 40s gate'}; "
+                                    f"discontinuity={int(disc)} reason={reason}; "
                                     f"passing through and updating PCR anchor")
                         self.last_pcr = pcr
                         self.reject_run = 0

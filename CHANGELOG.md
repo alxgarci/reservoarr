@@ -4,6 +4,8 @@ All notable changes to `reservoarr.py`. Each version's invariants are earned by 
 
 ## [Unreleased]
 
+- **The in-connection rewind gate now considers backward PCR jumps up to 100s.** The previous limit was 40s. A hold still depends on the available cushion, TS sync, PCR progression and the existing memory limits.
+
 - **Rewind counters now share the ordinary 15-second telemetry line.** When `RESV_REWIND_SKIP=1`, `rewind_state`, input, packet/PCR counts, PID, last PCR, held MB and cumulative event count are appended after `maxgap=`. The separate periodic `rewind in connection: status=…` line is removed; candidate, hold, skip and fail-open event lines remain unchanged. This gives dashboard graphs one sample per interval and keeps the event log concise.
 
 - **A fixed cushion threshold now decides whether the in-connection rewind gate starts holding.** `RESV_REWIND_MIN_CUSHION_S` defaults to 15s (minimum 12s) when `RESV_REWIND_SKIP=1`; it replaces the former requirement of overlap length plus 10s reserve and 2s margin. For example, a 20.1s backward PCR jump with 31.7s cushion now starts a hold instead of passing through. The existing 10s fail-open reserve, memory and PCR progression limits still release uncertain holds rather than starving the output. The threshold measures cushion when the jump is detected; it cannot guarantee the overlap will arrive before the reservoir drains. The rewind gate remains default-off.

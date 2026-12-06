@@ -58,19 +58,21 @@ def test_small_overlap_drops_only_prefix_and_keeps_same_burst_suffix(
     assert "forwarded=" in journal
 
 
-def test_overlap_uses_fixed_cushion_threshold_instead_of_overlap_length(resv, stream, tmp_path):
+@pytest.mark.parametrize("overlap_s", [20.1, 100.0])
+def test_overlap_uses_fixed_cushion_threshold_instead_of_overlap_length(
+        resv, stream, tmp_path, overlap_s):
     resv.REWIND_SKIP = True
     resv.REWIND_MIN_CUSHION_S = 15.0
     stream.upstream.rewind._cushion_s = lambda: 31.7
     normal = span(100, 140)
-    replay = span(119.9, 142)
+    replay = span(140 - overlap_s, 142)
     first_new = replay.index(packet(140.1))
     feed(stream, normal)
     feed(stream, replay)
     assert output(stream) == normal + replay[first_new:]
     journal = (tmp_path / "delaybuf.log").read_text()
-    assert "holding 20.1s PCR overlap" in journal
-    assert "skipped 20.1s" in journal
+    assert f"holding {overlap_s:.1f}s PCR overlap" in journal
+    assert f"skipped {overlap_s:.1f}s" in journal
 
 
 @pytest.mark.parametrize("cushion", [14.9, 15.0])
@@ -86,13 +88,14 @@ def test_overlap_at_or_below_fixed_cushion_threshold_passes_through(
     assert "minimum_start_cushion=15.0s" in journal
 
 
-def test_remote_epoch_is_passed_through(resv, stream, tmp_path):
+@pytest.mark.parametrize("reset_at", [0, 286.9])
+def test_backward_jump_beyond_limit_is_passed_through(resv, stream, tmp_path, reset_at):
     resv.REWIND_SKIP = True
-    normal, reset = span(360, 387), span(0, 2)
+    normal, reset = span(360, 387), span(reset_at, reset_at + 2)
     feed(stream, normal + reset)
     assert output(stream) == normal + reset
     journal = tmp_path / "delaybuf.log"
-    assert "reason=beyond 40s gate" in journal.read_text()
+    assert "reason=beyond 100s gate" in journal.read_text()
     assert "holding" not in journal.read_text()
 
 
