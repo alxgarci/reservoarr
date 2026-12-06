@@ -150,18 +150,6 @@ TS_SEAM_REPAIR = os.getenv("RESV_TS_SEAM_REPAIR", "0") == "1"
 REPLAY_HOLD_BYTES = 1024 * 1024
 REPLAY_MIN_CUSHION_S = 3.0
 REPLAY_STEP_MAX_S = 10.0
-REWIND_MAX_BACK_S = 100.0                                        # largest backward PCR jump eligible for a hold
-REWIND_HOLD_MAX_BYTES = 48 * 1024 * 1024                        # bounded pending data; no new env option
-REWIND_RESYNC_MAX_BYTES = 2 * 188                              # bounded search for three aligned TS sync bytes
-REWIND_RESERVE_S = 10.0                                         # fail open before starving the player
-REWIND_REARM_S = 20.0                                           # resume watching only after cushion recovers
-REWIND_REARM_PROGRESS_S = 2.0                                   # require a stable fresh PCR clock
-REWIND_HOLD_MARGIN_S = 2.0                                      # minimum cushion above the fail-open reserve
-REWIND_MIN_CUSHION_S = max(
-    REWIND_RESERVE_S + REWIND_HOLD_MARGIN_S,
-    float(os.getenv("RESV_REWIND_MIN_CUSHION_S", "15")),
-)                                                                    # entry threshold independent of overlap size
-REWIND_LOG_PROGRESS_BYTES = 1024 * 1024                        # detail while a hold is active
 TS_WRAP_S = (1 << 33) / 90000.0                                       # PCR base wraps every ~26.5h
 VIDEO_STREAM_TYPES = frozenset({0x01, 0x02, 0x10, 0x1B, 0x24, 0x42, 0xEA})
 AUDIO_STREAM_TYPES = frozenset({0x03, 0x04, 0x0F, 0x11, 0x81, 0x87})
@@ -1169,281 +1157,92 @@ class ReplaySkip:
         return b""
 
 class RewindSkip:
-    """Remove only small unflagged PCR overlaps within one HTTP connection."""
+    """Drop the incoming TS whenever the connection's PCR is below its maximum."""
 
-    def __init__(self, parser, reservoir):
-        self.parser = parser
-        self.reservoir = reservoir
+    def __init__(self):
         self.events_total = 0
+        self.dropped_total = 0
         self.on_reconnect()
 
     def on_reconnect(self, announce=False):
-        self.pcr_pid = self.last_pcr = None
-        self.reject_run = 0
-        self.bypass = False
-        self.bypass_progress = 0.0
-        self.held = bytearray()
-        self.seam = self.first = self.last_seen = None
-        self.scan = self.advanced_at = 0
-        self.hold_started = None
-        self.progress_reported = 0
+        self.pcr_pid = self.max_pcr = None
+        self.discard_since = None
         self.seen_bytes = self.scanned_packets = self.scanned_pcr = 0
-        self.no_sync_logged = False
         if announce and REWIND_SKIP:
-            self._trace(f"connection armed; awaiting PCR lock; eligible backward jump >0.5s "
-                        f"and <= {REWIND_MAX_BACK_S:.0f}s without discontinuity flag; "
-                        f"hold limit={REWIND_HOLD_MAX_BYTES / 1e6:.1f}MB, "
-                        f"reserve={REWIND_RESERVE_S:.0f}s "
-                        f"min_start_cushion={REWIND_MIN_CUSHION_S:.1f}s")
+            self._trace("connection armed; discarding below the highest PCR without holding")
 
     def _trace(self, message):
         self.events_total += 1
         log(f"rewind in connection: {message}", stderr=False)
 
     def stats(self):
-        """One compact snapshot for the ordinary 15-second telemetry line."""
-        state = "cooldown" if self.bypass else (
-            "holding" if self.seam is not None else "watching")
+        state = "discarding" if self.discard_since is not None else "watching"
         return (f" rewind_state={state} rewind_input={self.seen_bytes / 1e6:.1f}MB "
                 f"rewind_packets={self.scanned_packets} rewind_pcrs={self.scanned_pcr} "
                 f"rewind_pid={self.pcr_pid if self.pcr_pid is not None else -1} "
-                f"rewind_last_pcr={self.last_pcr if self.last_pcr is not None else -1:.3f} "
-                f"rewind_held={len(self.held) / 1e6:.1f}MB rewind_events={self.events_total}")
+                f"rewind_last_pcr={self.max_pcr if self.max_pcr is not None else -1:.3f} "
+                f"rewind_held=0.0MB rewind_events={self.events_total} "
+                f"rewind_dropped={self.dropped_total / 1e6:.1f}MB")
 
-    def discard_held(self):
-        """A flushing reconnect also discards any pending overlap."""
-        if REWIND_SKIP:
-            self._trace(f"flush requested; discarding {len(self.held)} pending bytes "
-                        f"without ingest; cooling down before rearm")
-        self.held.clear()
-        self.seam = None
-        self._enter_cooldown()
+    def finish_discard(self, reason):
+        if self.discard_since is None:
+            return
+        dropped = self.dropped_total - self.discard_mark
+        self._trace(f"discard ended: {reason}; discarded={dropped}B "
+                    f"elapsed={time.monotonic() - self.discard_since:.1f}s")
+        self.discard_since = None
 
-    def _enter_cooldown(self):
-        self.bypass = True
-        self.bypass_progress = 0.0
-        # The released overlap passes through the parser, so the old seam is
-        # no longer a trustworthy anchor for the next candidate.
-        self.pcr_pid = self.last_pcr = None
-        self.reject_run = 0
-
-    def _feed_cooldown(self, data):
-        """Track the new PCR clock while forwarding bytes unchanged."""
-        i = ts_sync(data, 0)
-        if i < 0:
-            return data
-        while i + 188 <= len(data):
-            if data[i] != 0x47:
-                i = ts_sync(data, i + 1)
-                if i < 0:
-                    break
-            self.scanned_packets += 1
-            found = packet_pcr(data, i)
-            if found:
-                pid, pcr, disc = found
-                self.scanned_pcr += 1
-                if self.pcr_pid is None:
-                    self.pcr_pid, self.last_pcr = pid, pcr
-                elif pid == self.pcr_pid:
-                    step = (pcr - self.last_pcr) % TS_WRAP_S
-                    if disc or step >= REPLAY_STEP_MAX_S:
-                        self.bypass_progress = 0.0
-                    elif step > 0:
-                        self.bypass_progress = min(REWIND_REARM_PROGRESS_S, self.bypass_progress + step)
-                    self.last_pcr = pcr
-            i += 188
-        cushion = self._cushion_s()
-        if self.bypass_progress >= REWIND_REARM_PROGRESS_S and cushion >= REWIND_REARM_S:
-            self.bypass = False
-            self._trace(f"filter rearmed in same connection after stable PCR progress "
-                        f"and cushion recovery; pid={self.pcr_pid} last_pcr={self.last_pcr:.3f} "
-                        f"cushion={cushion:.1f}s")
-        return data
-
-    def _release(self, reason):
-        data = bytes(self.held)
-        seam, first, last = self.seam, self.first, self.last_seen
-        cushion = self._cushion_s()
-        elapsed = time.monotonic() - self.hold_started if self.hold_started is not None else 0.0
-        self.held.clear()
-        self.seam = None
-        self._enter_cooldown()
-        self._trace(f"{reason}; passing through {len(data)} held bytes; "
-                    f"first_pcr={first} last_seen_pcr={last} seam_pcr={seam} "
-                    f"cushion={cushion:.1f}s held_for={elapsed:.1f}s; "
-                    f"filter cooling down; will rearm in this connection after "
-                    f"{REWIND_REARM_PROGRESS_S:.0f}s stable PCR progress and "
-                    f"{REWIND_REARM_S:.0f}s cushion")
-        return data
-
-    def release_held(self):
-        return self._release("connection ended before the seam") if self.seam is not None else b""
-
-    def _cushion_s(self):
-        with self.reservoir.cond:
-            buffered = self.reservoir.bytes
-            released = self.reservoir.in_total - buffered
-        cushion = self.parser.cushion_s(released)
-        if cushion is not None:
-            return cushion
-        rate = self.parser.content_rate() or self.reservoir.in_rate()
-        return buffered / max(rate, RATE_FLOOR)
-
-    def _feed_held(self, data):
-        self.held.extend(data)
-        if len(self.held) > REWIND_HOLD_MAX_BYTES or self.reservoir.bytes + len(self.held) > MAX_BYTES:
-            return self._release("hold exceeds memory limit")
-        i = self.scan
-        while i + 188 <= len(self.held):
-            self.scanned_packets += 1
-            if self.held[i] != 0x47:
-                # The prefix stays intact until a continuous PCR reaches the
-                # seam. A short byte slip should not release an entire replay.
-                end = i + REWIND_RESYNC_MAX_BYTES + 2 * 188 + 1
-                recovered = ts_sync(self.held[i:end], 1)
-                if recovered < 0:
-                    if len(self.held) >= end:
-                        return self._release("lost TS sync while holding; no bounded resync")
-                    break  # confirmation may straddle two upstream reads
-                self._trace(f"TS sync recovered while holding after {recovered}B at offset={i}B; "
-                            "checking PCR continuity before discarding")
-                i += recovered
-            found = packet_pcr(self.held, i)
-            if found and found[0] == self.pcr_pid:
-                self.scanned_pcr += 1
-                _, pcr, disc = found
-                if disc:
-                    return self._release("source discontinuity while holding")
-                step = (pcr - self.last_seen) % TS_WRAP_S
-                if step and step > REPLAY_STEP_MAX_S:
-                    return self._release(f"PCR stopped advancing through overlap "
-                                         f"(last={self.last_seen:.3f}s current={pcr:.3f}s "
-                                         f"delta={pcr - self.last_seen:+.3f}s)")
-                self.last_seen = pcr
-                self.advanced_at = i
-                ahead = (pcr - self.seam) % TS_WRAP_S
-                if 0 < ahead < REPLAY_STEP_MAX_S:
-                    dropped = i
-                    first, seam = self.first, self.seam
-                    tail = bytes(self.held[i:])
-                    self.held.clear()
-                    self.seam = None
-                    self.last_pcr = seam
-                    self.reject_run = 0
-                    elapsed = time.monotonic() - self.hold_started
-                    forwarded = self.feed(tail, already_counted=True)
-                    self._trace(f"skipped {(seam - first) % TS_WRAP_S:.1f}s "
-                                f"({dropped / 1e6:.1f}MB repeated); kept post-seam tail "
-                                f"first_pcr={first:.3f} seam_pcr={seam:.3f} "
-                                f"resume_pcr={pcr:.3f} tail={len(tail)}B "
-                                f"forwarded={len(forwarded)}B held_for={elapsed:.1f}s "
-                                f"cushion={self._cushion_s():.1f}s")
-                    return forwarded
-            if i - self.advanced_at > REPLAY_HOLD_BYTES:
-                return self._release("no advancing PCR within hold limit")
-            i += 188
-        self.scan = i
-        cushion = self._cushion_s()
-        if len(self.held) - self.progress_reported >= REWIND_LOG_PROGRESS_BYTES:
-            behind = (self.seam - self.last_seen) % TS_WRAP_S
-            self._trace(f"hold progress new_input={len(data)}B held={len(self.held)}B "
-                        f"scanned={self.scan}B first_pcr={self.first:.3f} "
-                        f"latest_pcr={self.last_seen:.3f} seam_pcr={self.seam:.3f} "
-                        f"remaining={behind:.1f}s cushion={cushion:.1f}s")
-            self.progress_reported = len(self.held)
-        if cushion <= REWIND_RESERVE_S:
-            return self._release("reservoir reached 10s safety reserve")
-        return b""
-
-    def feed(self, data, already_counted=False):
+    def feed(self, data):
         if not REWIND_SKIP or not data:
             return data
-        if not already_counted:
-            self.seen_bytes += len(data)
-        if self.bypass:
-            return self._feed_cooldown(data)
-        if self.seam is not None:
-            return self._feed_held(data)
-        i = ts_sync(data, 0)
-        if i < 0:
-            if not self.no_sync_logged:
-                self._trace(f"no three-packet TS sync in {len(data)}B read; "
-                            f"passing through; PCR lock unchanged")
-                self.no_sync_logged = True
-            return data
-        self.no_sync_logged = False
-        while i + 188 <= len(data):
+        self.seen_bytes += len(data)
+        discarding = self.discard_since is not None
+        keep_from, drop_from = (None, 0) if discarding else (0, None)
+        out = []
+        # The fetcher supplies packet-sized reads. Short reads may not contain
+        # three sync bytes; accept them if all of their packet starts line up.
+        if len(data) < 3 * 188 and len(data) % 188 == 0 and all(
+                data[i] == 0x47 for i in range(0, len(data), 188)):
+            i = 0
+        else:
+            i = ts_sync(data, 0)
+        while 0 <= i and i + 188 <= len(data):
             if data[i] != 0x47:
-                old = i
                 i = ts_sync(data, i + 1)
-                if i < 0:
-                    self._trace(f"TS sync lost at offset={old}B in {len(data)}B read; "
-                                f"no verified resync; passing through remaining bytes")
-                    break
-                self._trace(f"TS sync recovered at offset={i}B after {i - old}B; "
-                            f"continuing PCR scan")
+                continue
             self.scanned_packets += 1
-            found = packet_pcr(data, i)
+            found = packet_pcr(data, i) if not data[i + 1] & 0x80 else None
             if found:
-                pid, pcr, disc = found
+                pid, pcr, discontinuity = found
                 self.scanned_pcr += 1
                 if self.pcr_pid is None:
                     self.pcr_pid = pid
-                    self.last_pcr = pcr
-                    self._trace(f"PCR lock pid={pid} first_pcr={pcr:.3f}; "
-                                f"watching for eligible unflagged backward jumps")
-                elif pid == self.pcr_pid and pcr != self.last_pcr:
-                    raw = pcr - self.last_pcr
-                    if not disc and -REWIND_MAX_BACK_S <= raw < -0.5:
-                        cushion = self._cushion_s()
-                        if cushion <= REWIND_MIN_CUSHION_S:
-                            self._trace(f"PCR overlap passed through without hold: "
-                                        f"back={-raw:.1f}s cushion={cushion:.1f}s "
-                                        f"minimum_start_cushion={REWIND_MIN_CUSHION_S:.1f}s")
-                            self.last_pcr = pcr
-                            self.reject_run = 0
-                            i += 188
-                            continue
-                        self.seam = self.last_pcr
-                        self.first = self.last_seen = pcr
-                        self.held = bytearray(data[i:])
-                        self.scan = 188
-                        self.advanced_at = 0
-                        self.hold_started = time.monotonic()
-                        self.progress_reported = 0
-                        self._trace(f"holding {-raw:.1f}s PCR overlap "
-                                    f"pid={pid} previous_pcr={self.seam:.3f} "
-                                    f"current_pcr={pcr:.3f} read_offset={i}B "
-                                    f"already_forwarded={i}B initially_held={len(self.held)}B "
-                                    f"cushion={self._cushion_s():.1f}s; "
-                                    f"waiting for first PCR beyond {self.seam:.3f}")
-                        return data[:i] + self._feed_held(b"")
-                    if disc or raw < -REWIND_MAX_BACK_S:
-                        # Flagged discontinuities and remote epochs are outside
-                        # this gate; leave their handling to the parser/ffmpeg.
-                        reason = "source flag" if disc else f"beyond {REWIND_MAX_BACK_S:g}s gate"
-                        self._trace(f"PCR jump ignored: raw={raw:.3f}s "
-                                    f"last={self.last_pcr:.3f} current={pcr:.3f} "
-                                    f"discontinuity={int(disc)} reason={reason}; "
-                                    f"passing through and updating PCR anchor")
-                        self.last_pcr = pcr
-                        self.reject_run = 0
-                    elif 0 < (pcr - self.last_pcr) % TS_WRAP_S < REPLAY_STEP_MAX_S:
-                        self.last_pcr = pcr
-                        self.reject_run = 0
-                    else:
-                        self.reject_run += 1
-                        if self.reject_run == 1:
-                            self._trace(f"PCR sample rejected: raw={raw:.3f}s "
-                                        f"anchor={self.last_pcr:.3f} sample={pcr:.3f}; "
-                                        f"waiting for a stable clock")
-                        if self.reject_run > 25:
-                            self._trace(f"PCR anchor updated after {self.reject_run} "
-                                        f"rejected samples: {self.last_pcr:.3f} -> {pcr:.3f}")
-                            self.last_pcr = pcr
-                            self.reject_run = 0
+                if pid == self.pcr_pid:
+                    delta = 0.0 if self.max_pcr is None else pcr - self.max_pcr
+                    if abs(delta) > TS_WRAP_S / 2:
+                        delta -= math.copysign(TS_WRAP_S, delta)
+                    if delta >= 0 or discontinuity:
+                        if keep_from is None:
+                            self.dropped_total += i - drop_from
+                            self.finish_discard("source discontinuity" if discontinuity
+                                                else f"PCR caught up at {pcr:.3f}s")
+                            keep_from = i
+                        self.max_pcr = pcr
+                    elif keep_from is not None:
+                        out.append(data[keep_from:i])
+                        keep_from, drop_from = None, i
+                        self.discard_since = time.monotonic()
+                        self.discard_mark = self.dropped_total
+                        self._trace(f"discarding PCR overlap: back={-delta:.3f}s "
+                                    f"max_pcr={self.max_pcr:.3f}s current={pcr:.3f}s pid={pid}")
             i += 188
-        return data
+        if keep_from is None:
+            self.dropped_total += len(data) - drop_from
+        elif keep_from == 0:
+            return data
+        else:
+            out.append(data[keep_from:])
+        return b"".join(out)
 
 
 class PacketAligner:
@@ -1580,7 +1379,7 @@ class Upstream:
         self.parser = parser
         self.stop = stop
         self.replay = ReplaySkip(parser, reservoir)
-        self.rewind = RewindSkip(parser, reservoir)
+        self.rewind = RewindSkip()
         self.seam_repair = TsSeamRepair()
         self.lock = threading.Lock()                                  # guards the request fields below
         self.force = threading.Event()                                # a reconnect has been requested
@@ -1717,15 +1516,11 @@ class Upstream:
                 log(f"upstream error {type(e).__name__}: {e}; retry in {self.retry_wait()}s")
             if self.stop.is_set():
                 break
-            if self.flush_requested:
-                self.rewind.discard_held()
-            else:
+            if not self.flush_requested:
                 held = self.replay.release_held()
                 if held:
                     self.pass_rewind(held)
-                held = self.rewind.release_held()
-                if held:
-                    self.ingest(held)
+            self.rewind.finish_discard("connection ended")
             if self.arrived_total == 0:
                 tries_without_data += 1
                 if GIVEUP_TRIES and tries_without_data >= GIVEUP_TRIES:
@@ -2307,14 +2102,17 @@ class Stream:
     def dry_exit_due(self):
         """Seconds without a byte if it is time to give the channel back to
         Dispatcharr, else None. Called with the reservoir empty and data already
-        delivered. Dispatcharr retries the same URL until its attempt limit,
+        delivered. A run of discarded PCRs provides no new content, even if
+        upstream keeps sending bytes. Dispatcharr retries the same URL until its attempt limit,
         then switches streams; each dry process must be allowed to exit.
         A process that has delivered nothing never gets here: it stays to wait
         for its first byte, which is what lets a channel with no backups recover.
         Junk that no PCR ever came out of does not count as delivered either."""
         if DRY_EXIT_S <= 0 or self.parser.cum_pcr <= 0 or self.upstream.last_arrival is None:
             return None
-        silent = time.monotonic() - self.upstream.last_arrival
+        discard_since = self.upstream.rewind.discard_since
+        last_usable = self.upstream.last_arrival if discard_since is None else discard_since
+        silent = time.monotonic() - last_usable
         return silent if silent >= max(DRY_EXIT_S, 2 * self.parser.chunk_s()) else None
 
     def watch_ffmpeg(self, ff, retiring=None):
@@ -2532,8 +2330,12 @@ class Stream:
             elif delivered:
                 silent = self.dry_exit_due()
                 if silent is not None:
-                    log(f"upstream down and reservoir dry (no data {silent:.0f}s); "
-                        "exiting so Dispatcharr can retry or fail over")
+                    if self.upstream.rewind.discard_since is not None:
+                        log(f"rewind discard and reservoir dry (no new content {silent:.0f}s); "
+                            "exiting so Dispatcharr can retry or fail over")
+                    else:
+                        log(f"upstream down and reservoir dry (no data {silent:.0f}s); "
+                            "exiting so Dispatcharr can retry or fail over")
                     break
             now = time.monotonic()
             if timeline and now - timeline.saved_at >= TS_SAVE_EVERY_S:
@@ -2586,8 +2388,7 @@ def main():
     if AUDIO_TRACK_FORCED and AUDIO_START_ERRORS:
         log(f"RESV_AUDIO_TRACK={AUDIO_TRACK} is forced; automatic startup audio selection ignored")
     if REWIND_SKIP:
-        log("in-connection rewind skip enabled; periodic counters join the cushion line "
-            "every 15s; PCR candidates, hold progress, skips and pass-throughs are logged separately")
+        log("in-connection rewind skip enabled; dropping TS below the highest PCR without holding")
     announce_audio_codec()
     announce_audio_track()
     Stream(URL, UA).run()

@@ -81,8 +81,8 @@ def test_short_clock_restart_is_repaired_before_rewind_gate(resv, stream, monkey
     stream.upstream.pass_rewind(data)
     assert stream.reservoir.in_total == len(data)
     assert stream.parser.pcr_back == 0
-    assert stream.upstream.rewind.seam is None
+    assert stream.upstream.rewind.discard_since is None
     assert [stream.reservoir.take(0)[0][-1]] == [5]
     log = (tmp_path / "delaybuf.log").read_text()
     assert "TS seam repair: clock reset" in log
-    assert "rewind in connection: holding" not in log
+    assert "rewind in connection: discarding PCR overlap" not in log

@@ -52,12 +52,14 @@ def test_real_video_repeated_spans_are_removed_and_logged(resv, stream, synth_ts
     resv.REWIND_SKIP = True
     for start in range(0, len(regressed), resv.CHUNK):
         stream.upstream.pass_rewind(regressed[start:start + resv.CHUNK])
-    assert stream.upstream.rewind.seam is None
+    assert stream.upstream.rewind.discard_since is None
     assert stream.parser.pcr_back == 0
     assert stream.reservoir.in_total < len(regressed)
 
     filtered = b"".join(stream.reservoir.chunks)
-    assert filtered == raw[:at(75)]
+    # The equality boundary passes through, per the direct PCR rule.
+    seam = max(offset for offset, _ in points if offset < at(60))
+    assert filtered == raw[:at(60)] + raw[seam:at(75)]
     output = tmp_path / "rewind-filtered.ts"
     output.write_bytes(filtered)
     ffprobe = os.getenv("FFPROBE_BIN") or shutil.which("ffprobe")
@@ -72,8 +74,5 @@ def test_real_video_repeated_spans_are_removed_and_logged(resv, stream, synth_ts
     assert {"video", "audio"}.issubset(set(probe.stdout.splitlines()))
 
     journal = (tmp_path / "delaybuf.log").read_text()
-    assert "rewind in connection: holding" in journal
-    assert "rewind in connection: skipped" in journal
-    assert "kept post-seam tail" in journal
-    if slip_bytes:
-        assert f"TS sync recovered while holding after {slip_bytes}B" in journal
+    assert "rewind in connection: discarding PCR overlap" in journal
+    assert "rewind in connection: discard ended: PCR caught up" in journal
