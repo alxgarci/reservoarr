@@ -1,6 +1,6 @@
 [project]
 name = "reservoarr"
-version = "6.7.0"
+version = "6.9.0"
 description = "Delay-buffer stream profile for Dispatcharr — absorbs IPTV CDN gaps so Plex Live TV stops dying"
 readme = "README.md"
 license = { text = "MIT" }
@@ -15,7 +15,7 @@ dev = [
     "pytest>=8",
     "pytest-timeout>=2",
     "pytest-xdist>=3",
-    "ruff>=0.6",
+    "ruff==0.17.2",
 ]
 
 [build-system]

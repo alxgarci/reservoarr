@@ -45,6 +45,7 @@ import fcntl
 import json
 import math
 import os
+import queue
 import re
 import signal
 import socket
@@ -111,6 +112,12 @@ TS_DISCONTINUITY_QUIET_S = 10.0                                # clean gap betwe
 TS_DISCONTINUITY_RE = re.compile(rb"timestamp discontinuity \(stream id=(\d+)\):\s*(-?\d+), new offset=")
 DRY_SPELL_MIN_S = 0.5                                                 # shortest empty spell the stats line's dry= counts
 REJECT_MP4 = os.getenv("RESV_REJECT_MP4", "0") == "1"
+# RESV_START_AT_KEYFRAME=1: ffmpeg's input starts at the first video packet with
+# random_access_indicator, behind the last PAT and PMT, instead of wherever the
+# prefill ends (#32). Started mid-GOP, ffmpeg's 500KB probe has no SPS on a long
+# GOP: it writes the video with no size, and a downstream remux keeps the audio only.
+START_AT_KEYFRAME = os.getenv("RESV_START_AT_KEYFRAME", "0") == "1"
+KEYFRAME_WAIT_S = 6.0                                                 # from the tune, under Dispatcharr's 8s startup timeout
 AUDIO_ARGS = {
     "ac3": ["-c:a", "ac3", "-b:a", "192k", "-ac", "2"],
     "aac": ["-c:a", "aac", "-b:a", "192k", "-ac", "2", "-ar", "48000"],
@@ -196,6 +203,27 @@ FFMPEG_CMD = [
     *(["-af", ",".join(AUDIO_FILTERS)] if AUDIO_FILTERS else []),
     *(["-metadata:s:a:0", f"language={AUDIO_LANG}"] if AUDIO_LANG_OK else []),
     "-f", "mpegts", "-muxdelay", "0", "-muxpreload", "0", "pipe:1",
+]
+# Log-only: decode a copy of the released video in a second ffmpeg and log a
+# would-fire line when decoded pictures keep coming out damaged while the TS
+# layer is clean (no CC/sync errors, full rate), which none of the TS-side
+# detectors can see. Off by default: it costs one video decode per channel.
+DECODE_MONITOR = os.getenv("RESV_DECODE_MONITOR", "0") == "1"
+# Warning-level lines: the H.264 slice decoder's per-MB error, and the per-frame
+# corrupt flag (H.264, MPEG-2). error_resilience's "concealing N DC ..." is
+# info-level, so it never reaches this analyzer.
+DECODE_ERROR_RE = re.compile(r"corrupt decoded frame|error while decoding MB")
+DECODE_GRACE_S = 20.0                                                 # tune-in: first GOP decodes from mid-stream
+DECODE_BURST_GAP_S = 2.0                                              # error lines closer than this are one burst
+DECODE_BURST_MAX_S = 10.0                                             # ...up to this long: errors that never stop open a new one
+DECODE_WINDOW_S = 60.0
+DECODE_BURSTS = 3
+DECODE_DROP_QUIET_S = 5.0                                             # a dropped copy chunk breaks the analyzer's own decode
+DECODE_QUEUE_CHUNKS = 64
+DECODE_NICE = 10                                                      # the analyzer yields the CPU to ffmpeg and the pacer
+DECODE_CMD = [
+    FFMPEG_BIN, "-hide_banner", "-nostats", "-loglevel", "repeat+warning",   # repeat: no "Last message repeated N times"
+    "-threads", "1", "-f", "mpegts", "-i", "pipe:0", "-map", "0:v:0", "-f", "null", "-",
 ]
 TS_CHANNEL = re.sub(r"[^A-Za-z0-9_-]", "", os.getenv("RESV_TS_CHANNEL", ""))[:64]
 TS_WALLCLOCK = os.getenv("RESV_TS_WALLCLOCK", "1") != "0"             # without a channel: start the output on the wall clock
@@ -424,6 +452,24 @@ def pes_time(buf_, i):
             | buf_[i + 3] << 7 | buf_[i + 4] >> 1)
 
 
+def opens_with_sps(buf_, start, end, stream_type):
+    """Whether the PES payload of a random-access packet carries a sequence
+    parameter set: H.264 NAL 7, HEVC 32-34 (VPS/SPS/PPS lead an IRAP). Some
+    providers set random_access_indicator on packets with no IDR in them (#32);
+    released from one, ffmpeg's probe still finds no SPS. Other codecs: the flag alone."""
+    if stream_type not in (0x1B, 0x24):
+        return True
+    if buf_[start:start + 3] == b"\x00\x00\x01" and end - start >= 9:
+        start += 9 + buf_[start + 8]                                  # past the PES header
+    i = buf_.find(b"\x00\x00\x01", start, end - 3)
+    while i >= 0:
+        b = buf_[i + 3]
+        if (b & 0x1F == 7) if stream_type == 0x1B else (32 <= b >> 1 & 0x3F <= 34):
+            return True
+        i = buf_.find(b"\x00\x00\x01", i + 3, end - 3)
+    return False
+
+
 def carries_audio(stream_type, buf_, start, end):
     if stream_type in AUDIO_STREAM_TYPES:
         return True
@@ -617,6 +663,10 @@ class TsParser:
         self.cush_marks = deque()                                     # (fed, cum_pcr), popped as released
         self.pmt_pid = None
         self.audio_pids = ()                                         # PMT order = ffmpeg's 0:a:N order
+        self.first_rap = None                                         # stream offset of the first video random-access packet
+        self.tables = {}                                              # pid -> packets of the last whole PAT/PMT before first_rap
+        self.table_pkts = {}                                          # pid -> packets of the PAT/PMT section being assembled
+        self.video_type = None                                        # PMT stream_type of the video PID
         self.video = TrackHoles()
         self.audio = TrackHoles()
         self.holes_lock = threading.Lock()
@@ -681,8 +731,15 @@ class TsParser:
             pusi = buf_[i + 1] & 0x40
             if start < end:
                 if pid == 0 or pid == self.pmt_pid:
-                    self._psi(buf_, start, end, pid, pusi)
+                    if self.first_rap is None:                        # keep every packet of the section, not just its first
+                        pkts = [] if pusi else self.table_pkts.get(pid, [])
+                        self.table_pkts[pid] = pkts + [bytes(buf_[i:i + 188])]
+                    if self._psi(buf_, start, end, pid, pusi) and self.first_rap is None:
+                        self.tables[pid] = b"".join(self.table_pkts.pop(pid, []))
                 elif pid == self.video.pid and (pusi or self.video.head is not None):
+                    if (self.first_rap is None and pusi and afc & 0x2 and buf_[i + 4] and buf_[i + 5] & 0x40
+                            and opens_with_sps(buf_, start, end, self.video_type)):
+                        self.first_rap = self.base + i
                     self._pes(buf_, start, end, self.video, pusi)
                 elif pid == self.audio.pid and (pusi or self.audio.head is not None):
                     self._pes(buf_, start, end, self.audio, pusi)
@@ -766,7 +823,7 @@ class TsParser:
                     self._pat(bytes(section[:total]))
                 else:
                     self._pmt(bytes(section[:total]))
-                return
+                return True
         self.psi[pid] = section
 
     def _pat(self, section):
@@ -792,6 +849,7 @@ class TsParser:
             info = (section[j + 3] & 0x0F) << 8 | section[j + 4]
             if video is None and section[j] in VIDEO_STREAM_TYPES:
                 video = pid
+                self.video_type = section[j]
             if carries_audio(section[j], section, j + 5, min(j + 5 + info, stop)):
                 audio_pids.append(pid)
             j += 5 + info
@@ -931,6 +989,21 @@ class Reservoir:
                 self.dry_since = time.monotonic()
             self.cond.notify_all()
             return d, self.in_total - self.bytes
+
+    def skip_to(self, offset):
+        """Drop what is left before stream offset `offset`; it counts as
+        released. Takes the offset, not a count, so it holds after a take or
+        a flush too: what has left the reservoir is not dropped again."""
+        with self.cond:
+            n = offset - (self.in_total - self.bytes)
+            while n > 0 and self.chunks:
+                d = self.chunks.popleft()
+                if len(d) > n:
+                    self.chunks.appendleft(d[n:])
+                    d = d[:n]
+                self.bytes -= len(d)
+                n -= len(d)
+            self.cond.notify_all()
 
     def flush(self):
         with self.cond:
@@ -1841,9 +1914,10 @@ class Pacer:
     alone ran a VBR channel under realtime whenever it was denser than that
     average, down to ~40% of realtime when a drop in bitrate ended."""
 
-    def __init__(self, parser, reservoir):
+    def __init__(self, parser, reservoir, start_s=0.0):
         self.parser = parser
         self.reservoir = reservoir
+        self.start_s = start_s                                        # content position the release starts at
         self.release_start = time.monotonic()                         # set once; intentionally NOT reset on
         #                                                               reconnect (no per-seam headstart re-dump)
         self.headstart_bytes = 0                                      # byte backstop before PCR lock
@@ -1875,7 +1949,7 @@ class Pacer:
         # per-connection front-load burst stays banked in the reservoir.
         released_s = level.released_s
         if (now - self.release_start < 15
-                and (released_s < HEADSTART_S if released_s is not None
+                and (released_s - self.start_s < HEADSTART_S if released_s is not None
                      else self.headstart_bytes < 2560 * 1024)):
             self.headstart_bytes += n
             return
@@ -1937,6 +2011,184 @@ class CorruptionDetector:
         detail = f"+{dcc} ccerr/+{dsy} sync this window x{self.bad_wins} windows"
         self.bad_wins = 0
         return detail
+
+
+class DecodeMonitor:
+    """RESV_DECODE_MONITOR, log-only: a second ffmpeg decodes a copy of the
+    released video and its error lines are counted in bursts. A provider can
+    send a TS that is clean at the packet layer (no CC or sync errors, full
+    rate) while the picture inside is damaged; only a decoder sees that.
+    The copy never holds up the stream: feed() drops a chunk when the queue is
+    full, and the analyzer's errors right after it reaches the hole are not
+    counted. An analyzer that exits on its own is logged and the copy stops
+    for the rest of the tune."""
+
+    def __init__(self, now=None, context=None):
+        now = time.monotonic() if now is None else now
+        self.quiet_until = now + DECODE_GRACE_S
+        self.context = context                                        # () -> "reconnects=N ccerr=N ...", for the would-fire line
+        self.last_error = None
+        self.burst_start = None
+        self.bursts = deque()
+        self.errors = 0
+        self.fired = 0
+        self.dropped = 0
+        self.gap = False                                              # a chunk was dropped since the last one queued
+        self.win_errors = 0                                           # raw error lines since the last stats line
+        self.win_lock = threading.Lock()
+        self.q = queue.Queue(maxsize=DECODE_QUEUE_CHUNKS)
+        self.proc = None
+        self.reader = None
+        self.dead = threading.Event()                                 # analyzer gone or closing: stop copying
+        self.closing = False
+        self.last_lines = deque(maxlen=3)                             # for the exit line: ffmpeg says why before it goes
+
+    def observe(self, line, now):
+        """One analyzer stderr line. Returns a detail string when DECODE_BURSTS
+        bursts landed within DECODE_WINDOW_S, else None."""
+        if not DECODE_ERROR_RE.search(line):
+            return None
+        with self.win_lock:
+            self.win_errors += 1
+        if now < self.quiet_until:
+            return None
+        self.errors += 1
+        # A picture that stays broken prints errors without a pause, so a burst
+        # also ends after DECODE_BURST_MAX_S: minutes of damage are several
+        # bursts, not one that never closes.
+        new_burst = (self.last_error is None or now - self.last_error > DECODE_BURST_GAP_S
+                     or now - self.burst_start >= DECODE_BURST_MAX_S)
+        self.last_error = now
+        if not new_burst:
+            return None
+        self.burst_start = now
+        self.bursts.append(now)
+        while self.bursts and now - self.bursts[0] > DECODE_WINDOW_S:
+            self.bursts.popleft()
+        if len(self.bursts) < DECODE_BURSTS:
+            return None
+        detail = f"{len(self.bursts)} bursts in {now - self.bursts[0]:.0f}s; last: {line.strip()[:120]}"
+        self.bursts.clear()
+        self.fired += 1
+        return detail
+
+    def take_window_errors(self):
+        with self.win_lock:
+            n, self.win_errors = self.win_errors, 0
+        return n
+
+    def start(self):
+        try:
+            self.proc = subprocess.Popen(DECODE_CMD, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                         stderr=subprocess.PIPE, bufsize=0)
+        except OSError as e:
+            log(f"decode monitor: analyzer did not start ({e}); off for this tune")
+            return False
+        try:
+            # After the spawn rather than in a preexec_fn: the analyzer has no
+            # input yet, so its decoder threads, which inherit the niceness of
+            # the thread that starts them, do not exist either.
+            nice = min(19, os.getpriority(os.PRIO_PROCESS, 0) + DECODE_NICE)
+            os.setpriority(os.PRIO_PROCESS, self.proc.pid, nice)
+        except OSError:
+            pass
+        threading.Thread(target=self._writer, daemon=True).start()
+        self.reader = threading.Thread(target=self._reader, daemon=True)
+        self.reader.start()
+        log("decode monitor on (log-only)", stderr=False)
+        return True
+
+    def feed(self, data):
+        if self.dead.is_set():
+            return
+        try:
+            self.q.put_nowait((data, self.gap))
+            self.gap = False
+        except queue.Full:
+            self.dropped += 1
+            self.gap = True
+
+    def _writer(self):
+        try:
+            while not self.dead.is_set():
+                item = self.q.get()
+                if item is None:
+                    break
+                data, after_gap = item
+                if after_gap:
+                    # The analyzer reaches the hole only now, up to a full queue
+                    # after the drop: its errors from here are the drop's.
+                    self.quiet_until = max(self.quiet_until, time.monotonic() + DECODE_DROP_QUIET_S)
+                view = memoryview(data)
+                while view:
+                    view = view[self.proc.stdin.write(view):]         # a raw pipe write can be partial
+        except (OSError, ValueError):
+            self.dead.set()
+        try:
+            self.proc.stdin.close()
+        except OSError:
+            pass
+
+    def _reader(self):
+        fd = self.proc.stderr.fileno()
+        pending = b""
+        while True:
+            try:
+                chunk = os.read(fd, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            *lines, pending = (pending + chunk).split(b"\n")
+            pending = pending[-4096:]
+            for raw in lines:
+                self._line(raw.decode("utf-8", "replace"))
+        self._line(pending.decode("utf-8", "replace"))
+        self.dead.set()
+        if self.closing:
+            return
+        try:
+            rc = self.proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            rc = None
+        if not self.closing:
+            last = f"; last: {' | '.join(line[:120] for line in self.last_lines)}" if self.last_lines else ""
+            log(f"decode monitor: analyzer exited on its own (rc={rc}{last}); off for this tune", stderr=False)
+
+    def _line(self, line):
+        line = line.strip()
+        if not line:
+            return
+        self.last_lines.append(line)
+        if self.closing:
+            return                                                    # the decoder flushing a frame cut short by close()
+        detail = self.observe(line, time.monotonic())
+        if detail:
+            ctx = f"; {self.context()}" if self.context else ""
+            log(f"would-fire: decoded picture corruption ({detail}{ctx}); "
+                f"RESV_DECODE_MONITOR is log-only", stderr=False)
+
+    def close(self):
+        if self.proc is None:
+            return
+        self.closing = True
+        self.dead.set()
+        try:
+            self.q.put_nowait(None)
+        except queue.Full:
+            pass
+        try:
+            self.proc.terminate()
+            self.proc.wait(timeout=5)
+        except Exception:
+            try:
+                self.proc.kill()
+            except Exception:
+                pass
+        if self.reader:
+            self.reader.join(timeout=1)
+        log(f"decode monitor: errors={self.errors} would-fire={self.fired} dropped={self.dropped}",
+            stderr=False)
 
 
 def announce_audio_codec():
@@ -2045,6 +2297,8 @@ class Stream:
         self.upstream = Upstream(url, ua, self.reservoir, self.parser, self.stop)
         self.detector = CorruptionDetector()
         self.active_ff = None
+        self.decode = None                                            # DecodeMonitor when RESV_DECODE_MONITOR=1
+        self.start_s = 0.0                                            # content position of the first release
 
     def shutdown(self):
         self.stop.set()
@@ -2107,6 +2361,28 @@ class Stream:
         log(f"ffmpeg exited on its own (rc={rc}); shutting down")
         self.shutdown()
 
+    def start_at_keyframe(self, t0):
+        """RESV_START_AT_KEYFRAME: wait for the first video random-access packet
+        (KEYFRAME_WAIT_S from the tune at most), drop the reservoir up to it, and
+        return the PAT and PMT packets to write ahead of it, so ffmpeg opens on
+        the tables and an SPS. b"" if none came: release from the start."""
+        p, res = self.parser, self.reservoir
+        while (p.first_rap is None and not res.eof and not self.stop.is_set()
+               and time.monotonic() - t0 < KEYFRAME_WAIT_S):
+            time.sleep(0.05)
+        if self.stop.is_set():
+            return b""
+        if p.first_rap is None:
+            log(f"no video keyframe {time.monotonic() - t0:.1f}s into the tune; releasing from the start")
+            return b""
+        res.skip_to(p.first_rap)
+        # The head start counts from here, not from the first byte fetched:
+        # what was dropped never reached ffmpeg.
+        self.start_s = p.released_pcr(p.first_rap) or 0.0
+        log(f"starting at the first video keyframe: dropped {p.first_rap / 1e6:.2f}MB ahead of it, "
+            f"{time.monotonic() - t0:.1f}s into the tune")
+        return b"".join(p.tables[pid] for pid in (0, p.pmt_pid) if pid in p.tables)
+
     def start_ffmpeg(self, track, timeline):
         offset = output_ts_offset(timeline, time.time())
         ff = subprocess.Popen(ffmpeg_cmd(offset, track), stdin=subprocess.PIPE,
@@ -2157,13 +2433,23 @@ class Stream:
         log(f"prefill done: {self.reservoir.bytes / 1e6:.1f}MB in {time.monotonic() - t0:.1f}s, "
             f"releasing stream to ffmpeg")
 
+        head = self.start_at_keyframe(t0) if START_AT_KEYFRAME else b""
         selector = AudioTrackSelector()
         if selector.start_errors or selector.priority:
-            snapshot = self.reservoir.snapshot(AUDIO_PROBE_BYTES) if selector.start_errors else b""
+            snapshot = b""
+            if selector.start_errors:
+                snapshot = head + self.reservoir.snapshot(AUDIO_PROBE_BYTES - len(head))
             selector.choose_start(snapshot, len(self.parser.audio_pids))
         timeline = Timeline(timeline_path(), time.time()) if TS_CHANNEL else None
         if STALL_S > 0:
             threading.Thread(target=self.upstream.stall_watchdog, daemon=True).start()
+        if DECODE_MONITOR:
+            # Reconnect seams and flushes break the decode too: the would-fire
+            # line carries the counts that tell them from provider damage.
+            monitor = DecodeMonitor(context=lambda: f"reconnects={self.upstream.reconnects} "
+                                    f"ccerr={self.parser.cc_errors} sync={self.parser.sync_losses}")
+            if monitor.start():
+                self.decode = monitor
 
         def on_term(signum, frame):
             self.shutdown()
@@ -2181,20 +2467,12 @@ class Stream:
         signal.signal(signal.SIGTERM, on_term)
         signal.signal(signal.SIGINT, on_term)
 
-        pacer = Pacer(self.parser, self.reservoir)
         last_rc = None
         retiring = None
         relay = None
         try:
             ff, retiring, relay = self.start_ffmpeg(selector.current, timeline)
-            self.pump(ff, timeline, pacer)
-            self.retire_ffmpeg(ff, retiring, relay)
-            last_rc = ff.returncode
-            if timeline:
-                timeline.save(time.time())
-                if timeline.rejected:
-                    log(f"ts timeline: ignored {timeline.rejected} output PTS more than "
-                        f"{TS_MAX_LEAD_S:.0f}s ahead of the wall clock")
+            self.pump(ff, timeline, head)
         except (BrokenPipeError, OSError) as e:
             if not self.stop.is_set():
                 log(f"stream consumer gone ({type(e).__name__}); shutting down")
@@ -2213,15 +2491,26 @@ class Stream:
             if ff is not None:
                 self.retire_ffmpeg(ff, retiring or threading.Event(), relay)
                 last_rc = ff.returncode
+            if self.decode:
+                self.decode.close()
+            if timeline:
+                timeline.save(time.time())
+                if timeline.rejected:
+                    log(f"ts timeline: ignored {timeline.rejected} output PTS more than "
+                        f"{TS_MAX_LEAD_S:.0f}s ahead of the wall clock")
             log(f"stream wrapper exit (ffmpeg rc={last_rc})")
 
-    def pump(self, ff, timeline, pacer=None):
+    def pump(self, ff, timeline, head=b""):
         """Release the reservoir to ffmpeg's stdin at the content rate, and log
         the telemetry line every STATS_EVERY_S - also while the reservoir is
         dry, when the cushion it reports is the one thing worth knowing. Returns
         once the fetcher has ended, or once the upstream has been down too long
         with nothing left to release (dry_exit_due)."""
-        pacer = pacer or Pacer(self.parser, self.reservoir)
+        pacer = Pacer(self.parser, self.reservoir, self.start_s)
+        if head:
+            ff.stdin.write(head)                                      # PAT and PMT ahead of the keyframe
+            if self.decode:
+                self.decode.feed(head)
         delivered = False
         out_since_stats = 0
         last_stats = time.monotonic()
@@ -2236,6 +2525,8 @@ class Stream:
                 aligned, tail = align_to_188(tail, d)
                 if aligned:
                     ff.stdin.write(aligned)
+                    if self.decode:
+                        self.decode.feed(aligned)
                     out_since_stats += len(aligned)
                     delivered = True
             elif delivered:
@@ -2267,6 +2558,10 @@ class Stream:
             f"dry={res.take_dry(max(DRY_SPELL_MIN_S, 2 * p.chunk_s())):.1f}s "
             f"maxgap={self.upstream.take_max_gap():.1f}s{rewind_stats}",
             stderr=False)
+        if self.decode:
+            n = self.decode.take_window_errors()
+            if n:
+                log(f"decode monitor: {n} decoder error lines this window", stderr=False)
         detail = self.detector.window(p.cc_errors, p.sync_losses, res.in_total)
         if detail:
             if TS_RECONNECT:
