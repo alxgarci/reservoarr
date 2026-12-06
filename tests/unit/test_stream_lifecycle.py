@@ -81,6 +81,28 @@ def test_ffmpeg_stopped_by_us_is_not_reported(resv, stream, capsys):
     assert "exited on its own" not in capsys.readouterr().err
 
 
+def test_ffmpeg_discontinuity_limit_counts_only_the_current_episode(resv, stream, monkeypatch, capsys):
+    resv.TS_DISCONTINUITY_EXIT_S = 12
+    clock = iter([0, 5, 16, 22, 28])
+    monkeypatch.setattr(resv.time, "monotonic", lambda: next(clock))
+    video = "[vist#0:0/h264] timestamp discontinuity (stream id=256): -11093489, new offset= 179999959\n"
+    audio = "[aist#0:1/aac] timestamp discontinuity (stream id=257): 11093490, new offset= 168906469\n"
+    messages = video + audio + video + audio + video
+    ff = spawn(f"import sys, time; sys.stderr.write({messages!r}); sys.stderr.flush(); time.sleep(20)")
+    try:
+        stream.watch_ffmpeg(ff)
+        assert stream.stop.is_set()
+        assert ff.wait(timeout=2) < 0
+    finally:
+        if ff.poll() is None:
+            ff.kill()
+            ff.wait(timeout=2)
+    err = capsys.readouterr().err
+    assert "discontinuities persisted for 12.0s" in err
+    assert "last PID=256 delta=-11.093s" in err
+    assert "exiting so Dispatcharr can retry or fail over" in err
+
+
 def test_a_dead_ffmpeg_wakes_a_pump_waiting_on_a_dry_reservoir(resv, stream):
     t = threading.Thread(target=stream.pump, args=(FakeFfmpeg(), None), daemon=True)
     t.start()

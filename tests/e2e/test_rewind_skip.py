@@ -28,7 +28,8 @@ def offset_after(points, seconds):
 
 
 @pytest.mark.e2e
-def test_real_video_repeated_spans_are_removed_and_logged(resv, stream, synth_ts, tmp_path):
+@pytest.mark.parametrize("slip_bytes", [0, 64])
+def test_real_video_repeated_spans_are_removed_and_logged(resv, stream, synth_ts, tmp_path, slip_bytes):
     raw = synth_ts.read_bytes()
     points = pcr_points(resv, raw)
 
@@ -36,8 +37,9 @@ def test_real_video_repeated_spans_are_removed_and_logged(resv, stream, synth_ts
         return offset_after(points, seconds)
 
     # One unflagged, 20-second PCR overlap with new content in the same burst.
-    # This is the exact narrow case the gate handles.
-    regressed = raw[:at(60)] + raw[at(40):at(75)]
+    # Damage inside the replay must not escape into the kept video or cause
+    # the whole repeat to be forwarded after sync is recovered.
+    regressed = raw[:at(60)] + raw[at(40):at(50)] + bytes(slip_bytes) + raw[at(50):at(75)]
 
     unfiltered = resv.TsParser()
     for start in range(0, len(regressed), resv.CHUNK):
@@ -55,6 +57,7 @@ def test_real_video_repeated_spans_are_removed_and_logged(resv, stream, synth_ts
     assert stream.reservoir.in_total < len(regressed)
 
     filtered = b"".join(stream.reservoir.chunks)
+    assert filtered == raw[:at(75)]
     output = tmp_path / "rewind-filtered.ts"
     output.write_bytes(filtered)
     ffprobe = os.getenv("FFPROBE_BIN") or shutil.which("ffprobe")
@@ -72,3 +75,5 @@ def test_real_video_repeated_spans_are_removed_and_logged(resv, stream, synth_ts
     assert "rewind in connection: holding" in journal
     assert "rewind in connection: skipped" in journal
     assert "kept post-seam tail" in journal
+    if slip_bytes:
+        assert f"TS sync recovered while holding after {slip_bytes}B" in journal

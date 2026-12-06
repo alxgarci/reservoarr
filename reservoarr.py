@@ -99,6 +99,16 @@ TS_SUSTAIN_WINS = int(os.getenv("RESV_TS_SUSTAIN_WINS", "2"))         # consecut
 STALL_S = float(os.getenv("RESV_STALL_S", "25"))                      # no-ingest watchdog (#4); >CDN burst-gap, <urlopen 30s; 0=off
 GIVEUP_TRIES = int(os.getenv("RESV_GIVEUP_TRIES", "0"))               # exit after N no-data upstream tries so Dispatcharr fails over; 0=retry forever
 DRY_EXIT_S = float(os.getenv("RESV_DRY_EXIT_S", "5"))                 # reservoir empty and no byte for this long: exit so Dispatcharr acts; 0=off
+TS_DISCONTINUITY_EXIT_REQUESTED = os.getenv("RESV_TS_DISCONTINUITY_EXIT_MIN", "0").strip()
+try:
+    TS_DISCONTINUITY_EXIT_S = 60 * float(TS_DISCONTINUITY_EXIT_REQUESTED)
+except ValueError:
+    TS_DISCONTINUITY_EXIT_S = float("nan")
+TS_DISCONTINUITY_EXIT_OK = math.isfinite(TS_DISCONTINUITY_EXIT_S) and TS_DISCONTINUITY_EXIT_S >= 0
+if not TS_DISCONTINUITY_EXIT_OK:
+    TS_DISCONTINUITY_EXIT_S = 0
+TS_DISCONTINUITY_QUIET_S = 10.0                                # clean gap between ffmpeg error episodes
+TS_DISCONTINUITY_RE = re.compile(rb"timestamp discontinuity \(stream id=(\d+)\):\s*(-?\d+), new offset=")
 DRY_SPELL_MIN_S = 0.5                                                 # shortest empty spell the stats line's dry= counts
 REJECT_MP4 = os.getenv("RESV_REJECT_MP4", "0") == "1"
 AUDIO_ARGS = {
@@ -135,6 +145,7 @@ REPLAY_MIN_CUSHION_S = 3.0
 REPLAY_STEP_MAX_S = 10.0
 REWIND_MAX_BACK_S = 100.0                                        # largest backward PCR jump eligible for a hold
 REWIND_HOLD_MAX_BYTES = 48 * 1024 * 1024                        # bounded pending data; no new env option
+REWIND_RESYNC_MAX_BYTES = 2 * 188                              # bounded search for three aligned TS sync bytes
 REWIND_RESERVE_S = 10.0                                         # fail open before starving the player
 REWIND_REARM_S = 20.0                                           # resume watching only after cushion recovers
 REWIND_REARM_PROGRESS_S = 2.0                                   # require a stable fresh PCR clock
@@ -1213,7 +1224,17 @@ class RewindSkip:
         while i + 188 <= len(self.held):
             self.scanned_packets += 1
             if self.held[i] != 0x47:
-                return self._release("lost TS sync while holding")
+                # The prefix stays intact until a continuous PCR reaches the
+                # seam. A short byte slip should not release an entire replay.
+                end = i + REWIND_RESYNC_MAX_BYTES + 2 * 188 + 1
+                recovered = ts_sync(self.held[i:end], 1)
+                if recovered < 0:
+                    if len(self.held) >= end:
+                        return self._release("lost TS sync while holding; no bounded resync")
+                    break  # confirmation may straddle two upstream reads
+                self._trace(f"TS sync recovered while holding after {recovered}B at offset={i}B; "
+                            "checking PCR continuity before discarding")
+                i += recovered
             found = packet_pcr(self.held, i)
             if found and found[0] == self.pcr_pid:
                 self.scanned_pcr += 1
@@ -1222,7 +1243,9 @@ class RewindSkip:
                     return self._release("source discontinuity while holding")
                 step = (pcr - self.last_seen) % TS_WRAP_S
                 if step and step > REPLAY_STEP_MAX_S:
-                    return self._release("PCR stopped advancing through overlap")
+                    return self._release(f"PCR stopped advancing through overlap "
+                                         f"(last={self.last_seen:.3f}s current={pcr:.3f}s "
+                                         f"delta={pcr - self.last_seen:+.3f}s)")
                 self.last_seen = pcr
                 self.advanced_at = i
                 ahead = (pcr - self.seam) % TS_WRAP_S
@@ -1719,7 +1742,7 @@ class Upstream:
             self.ingest(d)
 
 
-def stderr_watcher(ff, on_corrupt):
+def stderr_watcher(ff, on_corrupt, on_discontinuity=None):
     """Relay ffmpeg stderr (Dispatcharr's logger reads ours) and hand every
     `Packet corrupt` dts to the corrupt-loop detector."""
     pat = re.compile(rb"Packet corrupt \(stream = \d+, dts = (\d+)\)")
@@ -1734,6 +1757,10 @@ def stderr_watcher(ff, on_corrupt):
         m = pat.search(raw)
         if m:
             on_corrupt(int(m.group(1)))
+        if on_discontinuity is not None:
+            match = TS_DISCONTINUITY_RE.search(raw)
+            if match:
+                on_discontinuity(int(match[1]), int(match[2]))
     pending = b""
     while True:
         # os.read on the fd returns whatever is already in the pipe, raw or
@@ -2043,7 +2070,32 @@ class Stream:
         unnoticed and the channel sat on dead air instead of ending, which is
         what lets Dispatcharr retry or fail over."""
         retiring = retiring or threading.Event()
-        stderr_watcher(ff, self.upstream.register_corrupt)
+        started = last = None
+
+        def on_discontinuity(pid, delta_us):
+            nonlocal started, last
+            if self.stop.is_set() or retiring.is_set():
+                return
+            now = time.monotonic()
+            if last is None or now - last >= TS_DISCONTINUITY_QUIET_S:
+                started = now
+            last = now
+            elapsed = now - started
+            if elapsed >= TS_DISCONTINUITY_EXIT_S:
+                log(f"ffmpeg timestamp discontinuities persisted for {elapsed:.1f}s "
+                    f"(RESV_TS_DISCONTINUITY_EXIT_MIN={TS_DISCONTINUITY_EXIT_S / 60:g}, "
+                    f"last PID={pid} delta={delta_us / 1e6:+.3f}s); "
+                    "exiting so Dispatcharr can retry or fail over")
+                self.shutdown()
+                # A stuck stdout can leave the pump blocked writing to stdin.
+                # Stopping the child also unblocks that write.
+                try:
+                    ff.kill()
+                except ProcessLookupError:
+                    pass
+
+        stderr_watcher(ff, self.upstream.register_corrupt,
+                       on_discontinuity if TS_DISCONTINUITY_EXIT_S else None)
         if self.stop.is_set() or retiring.is_set():
             return
         try:
@@ -2144,7 +2196,8 @@ class Stream:
                     log(f"ts timeline: ignored {timeline.rejected} output PTS more than "
                         f"{TS_MAX_LEAD_S:.0f}s ahead of the wall clock")
         except (BrokenPipeError, OSError) as e:
-            log(f"stream consumer gone ({type(e).__name__}); shutting down")
+            if not self.stop.is_set():
+                log(f"stream consumer gone ({type(e).__name__}); shutting down")
         except ValueError:
             # on_term (signal handler, runs in this thread) closes ff.stdin - the
             # close is deliberate: it unblocks a write wedged on a full pipe. But
@@ -2232,6 +2285,9 @@ def main():
             f"releasing the stream at no less than realtime (1.0)")
     if not AUDIO_START_ERRORS_OK:
         log(f"RESV_AUDIO_START_ERRORS={AUDIO_START_ERRORS_REQUESTED!r} is not a non-negative integer; disabled")
+    if not TS_DISCONTINUITY_EXIT_OK:
+        log(f"RESV_TS_DISCONTINUITY_EXIT_MIN={TS_DISCONTINUITY_EXIT_REQUESTED!r} "
+            "is not a finite non-negative number of minutes; disabled")
     if AUDIO_TRACK_FORCED and AUDIO_START_ERRORS:
         log(f"RESV_AUDIO_TRACK={AUDIO_TRACK} is forced; automatic startup audio selection ignored")
     if REWIND_SKIP:

@@ -119,6 +119,38 @@ def test_unresolved_overlap_releases_when_connection_ends(resv, stream, tmp_path
     assert "connection ended before the seam" in (tmp_path / "delaybuf.log").read_text()
 
 
+def test_short_ts_slip_during_hold_can_recover_across_reads(resv, stream, tmp_path):
+    resv.REWIND_SKIP = True
+    normal = span(100, 140)
+    after_slip = span(130.1, 142)
+    first_new = after_slip.index(packet(140.1))
+    feed(stream, normal)
+    feed(stream, span(120, 130))
+    # The first read ends inside the damaged area. The next can establish
+    # alignment again and confirm that the original PCR still applies.
+    stream.upstream.pass_rewind(b"\x00" * 64 + after_slip[:124])
+    assert stream.upstream.rewind.seam == 140
+    feed(stream, after_slip[124:])
+    assert output(stream) == normal + after_slip[first_new:]
+    journal = (tmp_path / "delaybuf.log").read_text()
+    assert "TS sync recovered while holding after 64B" in journal
+    assert "skipped 20.0s" in journal
+
+
+@pytest.mark.parametrize("damage, next_pcr, reason", [
+    (3 * 188, 130.1, "no bounded resync"),
+    (188, 151.0, "PCR stopped advancing through overlap"),
+])
+def test_uncertain_resync_forwards_the_whole_hold(resv, stream, tmp_path, damage, next_pcr, reason):
+    resv.REWIND_SKIP = True
+    normal = span(100, 140)
+    replay = span(120, 130) + b"\x00" * damage + span(next_pcr, next_pcr + 1)
+    feed(stream, normal)
+    feed(stream, replay)
+    assert output(stream) == normal + replay
+    assert reason in (tmp_path / "delaybuf.log").read_text()
+
+
 def test_unresolved_overlap_fails_open_at_reserve(resv, stream, tmp_path):
     resv.REWIND_SKIP = True
     normal, replay = span(100, 140), span(120, 125)

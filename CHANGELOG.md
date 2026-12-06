@@ -4,6 +4,10 @@ All notable changes to `reservoarr.py`. Each version's invariants are earned by 
 
 ## [Unreleased]
 
+- **Recover MPEG-TS alignment during a rewind hold.** The filter searches up to 376 bytes for three aligned packets and resumes checking PCR progression. It preserves the held bytes until the seam is confirmed. An unverified alignment or clock still releases the whole hold. Clock failures now log both PCR values and their delta.
+
+- **Optional exit on sustained FFmpeg timestamp discontinuities.** Set `RESV_TS_DISCONTINUITY_EXIT_MIN` to a number of minutes. A gap of at least 10s between corrections starts a fresh episode. The default `0` disables this exit.
+
 - **The in-connection rewind gate now considers backward PCR jumps up to 100s.** The previous limit was 40s. A hold still depends on the available cushion, TS sync, PCR progression and the existing memory limits.
 
 - **Rewind counters now share the ordinary 15-second telemetry line.** When `RESV_REWIND_SKIP=1`, `rewind_state`, input, packet/PCR counts, PID, last PCR, held MB and cumulative event count are appended after `maxgap=`. The separate periodic `rewind in connection: status=…` line is removed; candidate, hold, skip and fail-open event lines remain unchanged. This gives dashboard graphs one sample per interval and keeps the event log concise.
