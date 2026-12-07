@@ -38,9 +38,10 @@ def test_discards_immediately_until_pcr_equals_maximum(resv, stream, tmp_path, p
         if part is older:
             assert output(stream) == normal
             assert stream.upstream.rewind.dropped_total == len(older)
-            assert "rewind_state=discarding" in stream.upstream.rewind.stats()
+            assert stream.upstream.rewind.pcr_dropped == 2
     assert output(stream) == normal + fresh
     assert stream.upstream.rewind.discard_since is None
+    assert stream.upstream.rewind.pcr_dropped == 2
     assert stream.parser.pcr_back == 0
     journal = (tmp_path / "delaybuf.log").read_text()
     assert "discarding PCR overlap" in journal
@@ -55,6 +56,7 @@ def test_keeps_the_live_prefix_and_suffix_in_one_read(resv, stream):
     repeat = packet(195) + packet(500, pid=PID + 1) + PAYLOAD
     stream.upstream.pass_rewind(before + repeat + after)
     assert output(stream) == before + after
+    assert stream.upstream.rewind.pcr_dropped == 1
 
 
 def test_source_discontinuity_resets_maximum(resv, stream):
@@ -72,19 +74,26 @@ def test_jump_just_over_ten_minutes_ends_an_active_discard(resv, stream, tmp_pat
     stream.upstream.pass_rewind(data)
     assert output(stream) == packet(800) + packet(800.040) + packet(800.120)
     assert stream.upstream.rewind.dropped_total == 2 * 188
+    assert stream.upstream.rewind.pcr_dropped == 1
     assert stream.upstream.rewind.discard_since is None
     journal = (tmp_path / "delaybuf.log").read_text()
     assert "clock reset: back=600.001s exceeds 600s" in journal
     assert "discard ended: clock reset; discarded=376B" in journal
 
 
-def test_new_connection_does_not_restore_discarded_bytes(resv, stream):
+def test_new_connection_preserves_the_discard_count(resv, stream, tmp_path):
     resv.REWIND_SKIP = True
     stream.upstream.pass_rewind(packet(140) + PAYLOAD + packet(120))
     stream.upstream.rewind.finish_discard("connection ended")
     stream.upstream.rewind.on_reconnect()
-    stream.upstream.pass_rewind(packet(5) + PAYLOAD + packet(6))
+    stream.parser.on_reconnect()
+    stream.upstream.pass_rewind(packet(5) + PAYLOAD + packet(6) + packet(4))
     assert output(stream) == packet(140) + PAYLOAD + packet(5) + PAYLOAD + packet(6)
+    level = resv.Pacer(stream.parser, stream.reservoir).measure(0)
+    stream.report(level, 0)
+    stats = (tmp_path / "delaybuf.log").read_text().splitlines()[-1]
+    assert "pcr_back=0" in stats
+    assert [field for field in stats.split() if field.startswith("rewind_")] == ["rewind_pcr_dropped=2"]
 
 
 def test_pcr_wrap_and_replay_across_wrap(resv, stream):

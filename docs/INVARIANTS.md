@@ -20,7 +20,7 @@ short list of rules anyone editing `reservoarr.py` must respect.
 | 12 | **No `-fflags +nobuffer`** | Costs the whole first GOP of video: the demuxer hands packets on before it has the parameter sets, so the output opens with audio and no picture until the next IDR. Measured on an 8.3s-GOP channel as a 7.75s seam that made `ffprobe` report `width=0` and players show a blank frame; without the flag the same input starts at 0.05s. |
 | 13 | **Rewind discard follows one connection's PCR** (`RESV_REWIND_SKIP=1`) | An unflagged backward PCR of up to 600s starts immediate discard until the same PID reaches or exceeds the previous maximum. Larger regressions preserve packets and apply a shared offset to PCR, PTS and DTS. The filter compares across PCR wrap and restarts its reference on flagged PCR discontinuities and reconnects. It keeps no replay bytes. This can drop fresh video after an unflagged clock reset. The dry exit can end an attempt when discarding drains the reservoir. The reconnect gate (`RESV_REPLAY_SKIP`) retains its own rules. |
 
-The ordinary 15s cushion line carries rewind state, input counters and discarded bytes. The event log marks the beginning and end of each discard.
+The ordinary 15s cushion line carries the cumulative `rewind_pcr_dropped` counter. The event log marks the beginning and end of each discard and reports the discarded bytes.
 
 ## Decisions deliberately NOT taken
 

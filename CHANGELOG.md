@@ -4,6 +4,8 @@ All notable changes to `reservoarr.py`. Each version's invariants are earned by 
 
 ## [Unreleased]
 
+- **The periodic rewind telemetry now reports only `rewind_pcr_dropped`.** It counts discarded PCR packets on the reference PID across reconnects within a process. Event logs still show discarded bytes and clock resets.
+
 - **The simple rewind filter preserves incoming TS after backward PCR jumps over 10 minutes.** The filter rebases PCR, PTS and DTS onto the preceding timeline and logs the reset separately from discards. An eligible regression of exactly 600s still uses immediate discard.
 
 - **The simple rewind filter drops below the PCR maximum immediately.** On this branch, `RESV_REWIND_SKIP=1` discards packets until the selected PCR reaches or exceeds the previous maximum. The reference resets on a flagged PCR discontinuity or a new connection. This replaces the hold, cushion threshold, replay duration limit and cooldown for rewinds within one connection. If discarding drains the reservoir, the existing dry exit can end the attempt.

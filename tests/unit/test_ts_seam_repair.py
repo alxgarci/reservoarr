@@ -105,6 +105,7 @@ def test_large_clock_reset_keeps_video_and_audio_with_a_shared_offset(resv, stre
                            + _packet(audio, 0, pts=10826.07, marker=4)
                            + _packet(video, 3, 10826.14, 10826.30, 10826.14, 5))
     assert stream.upstream.rewind.dropped_total == 0
+    assert stream.upstream.rewind.pcr_dropped == 0
     assert stream.parser.pcr_back == 0
     assert "clock reset: back=10796.720s exceeds 600s" in (tmp_path / "delaybuf.log").read_text()
     resv.REPLAY_SKIP = True

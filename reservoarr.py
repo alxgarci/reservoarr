@@ -1174,7 +1174,7 @@ class RewindSkip:
     """Discard short PCR regressions and keep new clock epochs in sequence."""
 
     def __init__(self):
-        self.events_total = 0
+        self.pcr_dropped = 0
         self.dropped_total = 0
         self.clock_offset = 0  # keep the translated clock for ffmpeg across HTTP reconnects
         self.on_reconnect()
@@ -1182,23 +1182,12 @@ class RewindSkip:
     def on_reconnect(self, announce=False):
         self.pcr_pid = self.max_pcr = None
         self.discard_since = None
-        self.seen_bytes = self.scanned_packets = self.scanned_pcr = 0
         if announce and REWIND_SKIP:
             self._trace(f"connection armed; discarding PCR overlaps up to {REWIND_MAX_BACK_S:g}s; "
                         "larger backward jumps are treated as clock resets")
 
     def _trace(self, message):
-        self.events_total += 1
         log(f"rewind in connection: {message}", stderr=False)
-
-    def stats(self):
-        state = "discarding" if self.discard_since is not None else "watching"
-        return (f" rewind_state={state} rewind_input={self.seen_bytes / 1e6:.1f}MB "
-                f"rewind_packets={self.scanned_packets} rewind_pcrs={self.scanned_pcr} "
-                f"rewind_pid={self.pcr_pid if self.pcr_pid is not None else -1} "
-                f"rewind_last_pcr={self.max_pcr if self.max_pcr is not None else -1:.3f} "
-                f"rewind_held=0.0MB rewind_events={self.events_total} "
-                f"rewind_dropped={self.dropped_total / 1e6:.1f}MB")
 
     def finish_discard(self, reason):
         if self.discard_since is None:
@@ -1211,7 +1200,6 @@ class RewindSkip:
     def feed(self, data):
         if not REWIND_SKIP or not data:
             return data
-        self.seen_bytes += len(data)
         discarding = self.discard_since is not None
         keep_from, drop_from = (None, 0) if discarding else (0, None)
         out = []
@@ -1227,11 +1215,9 @@ class RewindSkip:
             if data[i] != 0x47:
                 i = ts_sync(data, i + 1)
                 continue
-            self.scanned_packets += 1
             found = packet_pcr(data, i) if not data[i + 1] & 0x80 else None
             if found:
                 pid, pcr, discontinuity = found
-                self.scanned_pcr += 1
                 if self.pcr_pid is None:
                     self.pcr_pid = pid
                 if pid == self.pcr_pid:
@@ -1258,13 +1244,15 @@ class RewindSkip:
                             self.finish_discard(reason)
                             keep_from = i
                         self.max_pcr = pcr
-                    elif keep_from is not None:
-                        out.append((rewritten if rewritten is not None else data)[keep_from:i])
-                        keep_from, drop_from = None, i
-                        self.discard_since = time.monotonic()
-                        self.discard_mark = self.dropped_total
-                        self._trace(f"discarding PCR overlap: back={-delta:.3f}s "
-                                    f"max_pcr={self.max_pcr:.3f}s current={pcr:.3f}s pid={pid}")
+                    else:
+                        self.pcr_dropped += 1
+                        if keep_from is not None:
+                            out.append((rewritten if rewritten is not None else data)[keep_from:i])
+                            keep_from, drop_from = None, i
+                            self.discard_since = time.monotonic()
+                            self.discard_mark = self.dropped_total
+                            self._trace(f"discarding PCR overlap: back={-delta:.3f}s "
+                                        f"max_pcr={self.max_pcr:.3f}s current={pcr:.3f}s pid={pid}")
             if keep_from is not None and self.clock_offset:
                 pes = TsSeamRepair._pes(data, i)
                 if found or pes:
@@ -2387,7 +2375,7 @@ class Stream:
         p, res = self.parser, self.reservoir
         src = "pcr" if level.cush_pcr is not None else "byte"
         vholes, aholes = p.take_holes_pct()
-        rewind_stats = self.upstream.rewind.stats() if REWIND_SKIP else ""
+        rewind_stats = f" rewind_pcr_dropped={self.upstream.rewind.pcr_dropped}" if REWIND_SKIP else ""
         log(f"cushion={level.cush:.0f}s({src}) buf={res.bytes / 1e6:.1f}MB "
             f"out={orate * 8 / 1e6:.2f}Mbps in={res.in_rate() * 8 / 1e6:.2f}Mbps "
             f"crate={(level.crate or 0) * 8 / 1e6:.2f}Mbps in_total={res.in_total / 1e6:.0f}MB "
