@@ -86,3 +86,29 @@ def test_short_clock_restart_is_repaired_before_rewind_gate(resv, stream, monkey
     log = (tmp_path / "delaybuf.log").read_text()
     assert "TS seam repair: clock reset" in log
     assert "rewind in connection: discarding PCR overlap" not in log
+
+
+def test_large_clock_reset_keeps_video_and_audio_with_a_shared_offset(resv, stream, tmp_path):
+    resv.TS_SEAM_REPAIR = True
+    resv.REWIND_SKIP = True
+    video, audio = 256, 257
+    before = (_packet(video, 0, 10825.94, 10826.10, 10825.94, 1)
+              + _packet(video, 1, 10826.02, 10826.18, 10826.02, 2))
+    after = (_packet(video, 2, 29.30, 29.46, 29.30, 3)
+             + _packet(audio, 0, pts=29.31, marker=4)
+             + _packet(video, 3, 29.38, 29.54, 29.38, 5))
+    # Split across reads to verify the offset is also applied to later audio.
+    stream.upstream.pass_rewind(before + after[:188])
+    stream.upstream.pass_rewind(after[188:])
+    out = b"".join(stream.reservoir.chunks)
+    assert out == before + (_packet(video, 2, 10826.06, 10826.22, 10826.06, 3)
+                           + _packet(audio, 0, pts=10826.07, marker=4)
+                           + _packet(video, 3, 10826.14, 10826.30, 10826.14, 5))
+    assert stream.upstream.rewind.dropped_total == 0
+    assert stream.parser.pcr_back == 0
+    assert "clock reset: back=10796.720s exceeds 600s" in (tmp_path / "delaybuf.log").read_text()
+    resv.REPLAY_SKIP = True
+    stream.upstream.replay.arm(timestamp_offset=stream.upstream.rewind.clock_offset)
+    pid, pcr = stream.upstream.replay.seam
+    assert pid == video
+    assert pcr == 29.38

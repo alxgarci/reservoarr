@@ -146,6 +146,7 @@ AUDIO_DISCONTINUITY_RE = re.compile(rb"\[aist#0:\d+/[^\]]+\].*timestamp disconti
 REPLAY_SKIP = os.getenv("RESV_REPLAY_SKIP", "0") == "1"
 REPLAY_MAX_S = float(os.getenv("RESV_REPLAY_MAX_S", "60"))
 REWIND_SKIP = os.getenv("RESV_REWIND_SKIP", "0") == "1"
+REWIND_MAX_BACK_S = 600.0                                       # larger regressions start a new clock
 TS_SEAM_REPAIR = os.getenv("RESV_TS_SEAM_REPAIR", "0") == "1"
 REPLAY_HOLD_BYTES = 1024 * 1024
 REPLAY_MIN_CUSHION_S = 3.0
@@ -559,6 +560,24 @@ class TsSeamRepair:
         buf_[at + 3] = value >> 7 & 0xFF
         buf_[at + 4] = (value & 0x7F) << 1 | 1
 
+    @classmethod
+    def shift_timestamps(cls, buf_, i, offset, pcr, pes):
+        """Apply one 90 kHz offset to PCR and the PES timestamps in this packet."""
+        if pcr:
+            base = (buf_[i + 6] << 25 | buf_[i + 7] << 17 | buf_[i + 8] << 9
+                    | buf_[i + 9] << 1 | buf_[i + 10] >> 7)
+            base = (base + offset) & ((1 << 33) - 1)
+            buf_[i + 6] = base >> 25 & 0xFF
+            buf_[i + 7] = base >> 17 & 0xFF
+            buf_[i + 8] = base >> 9 & 0xFF
+            buf_[i + 9] = base >> 1 & 0xFF
+            buf_[i + 10] = (buf_[i + 10] & 0x7F) | (base & 1) << 7
+        if pes:
+            pts_at, dts_at = pes
+            cls._write_time(buf_, pts_at, pes_time(buf_, pts_at) + offset)
+            if dts_at != pts_at:
+                cls._write_time(buf_, dts_at, pes_time(buf_, dts_at) + offset)
+
     def feed(self, data):
         if not TS_SEAM_REPAIR or not data:
             return data
@@ -593,21 +612,10 @@ class TsSeamRepair:
                             f"{raw_pcr / 90000:.3f}s, rebasing timestamps by "
                             f"{self.offset / 90000:.3f}s; preserving all packets", stderr=False)
                 self.last_pcr = raw_pcr
-                if self.offset:
-                    base = (raw_pcr + self.offset) & ((1 << 33) - 1)
-                    out[i + 6] = base >> 25 & 0xFF
-                    out[i + 7] = base >> 17 & 0xFF
-                    out[i + 8] = base >> 9 & 0xFF
-                    out[i + 9] = base >> 1 & 0xFF
-                    out[i + 10] = (out[i + 10] & 0x7F) | (base & 1) << 7
             if pes:
-                pts_at, dts_at = pes
-                raw_dts = pes_time(out, dts_at)
-                self.last_dts[pid] = raw_dts + self.offset
-                if self.offset:
-                    self._write_time(out, pts_at, pes_time(out, pts_at) + self.offset)
-                    if dts_at != pts_at:
-                        self._write_time(out, dts_at, raw_dts + self.offset)
+                self.last_dts[pid] = pes_time(out, pes[1]) + self.offset
+            if self.offset:
+                self.shift_timestamps(out, i, self.offset, pcr, pes)
             if pid != 0x1FFF and afc & 1:
                 raw_cc = out[i + 3] & 15
                 if pid in self.pending_cc:
@@ -1076,13 +1084,19 @@ class ReplaySkip:
         self.scan = self.first = self.prev = None
         self.advanced_at = 0
 
-    def arm(self, allowed=True):
+    def arm(self, allowed=True, *, timestamp_offset=0):
         self.held = bytearray()
         self.scan = self.first = self.prev = None
         self.advanced_at = 0
         p = self.parser
         ready = allowed and REPLAY_SKIP and p.pcr_pid is not None and p.last_pcr is not None
-        self.seam = (p.pcr_pid, p.last_pcr) if ready else None
+        self.seam = None
+        if not ready:
+            return
+        # ReplaySkip reads source bytes before either timestamp repair.
+        # Undo offsets in PCR ticks so equality at the seam survives rounding.
+        ticks = round(p.last_pcr * 27_000_000) - timestamp_offset * 300
+        self.seam = (p.pcr_pid, ticks % ((1 << 33) * 300) / 27_000_000)
 
     def _release(self, reason):
         out, self.held = self.held, bytearray()
@@ -1157,11 +1171,12 @@ class ReplaySkip:
         return b""
 
 class RewindSkip:
-    """Drop the incoming TS whenever the connection's PCR is below its maximum."""
+    """Discard short PCR regressions and keep new clock epochs in sequence."""
 
     def __init__(self):
         self.events_total = 0
         self.dropped_total = 0
+        self.clock_offset = 0  # keep the translated clock for ffmpeg across HTTP reconnects
         self.on_reconnect()
 
     def on_reconnect(self, announce=False):
@@ -1169,7 +1184,8 @@ class RewindSkip:
         self.discard_since = None
         self.seen_bytes = self.scanned_packets = self.scanned_pcr = 0
         if announce and REWIND_SKIP:
-            self._trace("connection armed; discarding below the highest PCR without holding")
+            self._trace(f"connection armed; discarding PCR overlaps up to {REWIND_MAX_BACK_S:g}s; "
+                        "larger backward jumps are treated as clock resets")
 
     def _trace(self, message):
         self.events_total += 1
@@ -1199,6 +1215,7 @@ class RewindSkip:
         discarding = self.discard_since is not None
         keep_from, drop_from = (None, 0) if discarding else (0, None)
         out = []
+        rewritten = None
         # The fetcher supplies packet-sized reads. Short reads may not contain
         # three sync bytes; accept them if all of their packet starts line up.
         if len(data) < 3 * 188 and len(data) % 188 == 0 and all(
@@ -1221,27 +1238,46 @@ class RewindSkip:
                     delta = 0.0 if self.max_pcr is None else pcr - self.max_pcr
                     if abs(delta) > TS_WRAP_S / 2:
                         delta -= math.copysign(TS_WRAP_S, delta)
-                    if delta >= 0 or discontinuity:
+                    clock_reset = delta < -REWIND_MAX_BACK_S
+                    if clock_reset:
+                        # Start this epoch one nominal 25 fps frame after the
+                        # previous maximum. Keep the same offset for audio.
+                        shift = round(-delta * 90000) + 3600
+                        self.clock_offset += shift
+                        self._trace(f"clock reset: back={-delta:.3f}s exceeds {REWIND_MAX_BACK_S:g}s "
+                                    f"(pid={pid} previous={self.max_pcr:.3f}s current={pcr:.3f}s); "
+                                    f"preserving incoming TS and rebasing PCR/PTS/DTS by +{shift / 90000:.3f}s")
+                    if delta >= 0 or discontinuity or clock_reset:
                         if keep_from is None:
                             self.dropped_total += i - drop_from
-                            self.finish_discard("source discontinuity" if discontinuity
-                                                else f"PCR caught up at {pcr:.3f}s")
+                            reason = f"PCR caught up at {pcr:.3f}s"
+                            if clock_reset:
+                                reason = "clock reset"
+                            elif discontinuity:
+                                reason = "source discontinuity"
+                            self.finish_discard(reason)
                             keep_from = i
                         self.max_pcr = pcr
                     elif keep_from is not None:
-                        out.append(data[keep_from:i])
+                        out.append((rewritten if rewritten is not None else data)[keep_from:i])
                         keep_from, drop_from = None, i
                         self.discard_since = time.monotonic()
                         self.discard_mark = self.dropped_total
                         self._trace(f"discarding PCR overlap: back={-delta:.3f}s "
                                     f"max_pcr={self.max_pcr:.3f}s current={pcr:.3f}s pid={pid}")
+            if keep_from is not None and self.clock_offset:
+                pes = TsSeamRepair._pes(data, i)
+                if found or pes:
+                    if rewritten is None:
+                        rewritten = bytearray(data)
+                    TsSeamRepair.shift_timestamps(rewritten, i, self.clock_offset, found, pes)
             i += 188
         if keep_from is None:
             self.dropped_total += len(data) - drop_from
         elif keep_from == 0:
-            return data
+            return bytes(rewritten) if rewritten is not None else data
         else:
-            out.append(data[keep_from:])
+            out.append((rewritten if rewritten is not None else data)[keep_from:])
         return b"".join(out)
 
 
@@ -1504,7 +1540,8 @@ class Upstream:
                 r = urllib.request.urlopen(req, timeout=30)
                 with self.lock:
                     self.response = r
-                self.replay.arm(allowed=not flushed)
+                self.replay.arm(allowed=not flushed,
+                                timestamp_offset=self.seam_repair.offset + self.rewind.clock_offset)
                 self.rewind.on_reconnect(announce=True)
                 self.parser.on_reconnect()
                 log(f"upstream connected edge={edge_of(r.geturl())}")
@@ -2388,7 +2425,8 @@ def main():
     if AUDIO_TRACK_FORCED and AUDIO_START_ERRORS:
         log(f"RESV_AUDIO_TRACK={AUDIO_TRACK} is forced; automatic startup audio selection ignored")
     if REWIND_SKIP:
-        log("in-connection rewind skip enabled; dropping TS below the highest PCR without holding")
+        log(f"in-connection rewind skip enabled; discarding PCR overlaps up to {REWIND_MAX_BACK_S:g}s, "
+            "rebasing larger backward jumps")
     announce_audio_codec()
     announce_audio_track()
     Stream(URL, UA).run()

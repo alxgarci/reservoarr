@@ -25,12 +25,12 @@ def test_disabled_is_byte_exact(resv, stream):
 
 
 @pytest.mark.parametrize("packets_per_read", [1, 3, 10])
-@pytest.mark.parametrize("older_pcr", [139.9, 135, 5])
+@pytest.mark.parametrize("older_pcr", [799.9, 795, 200])
 def test_discards_immediately_until_pcr_equals_maximum(resv, stream, tmp_path, packets_per_read, older_pcr):
     resv.REWIND_SKIP = True
-    normal = packet(139) + PAYLOAD + packet(140)
+    normal = packet(799) + PAYLOAD + packet(800)
     older = packet(older_pcr) + PAYLOAD + packet(older_pcr + 0.04) + PAYLOAD
-    fresh = packet(140) + PAYLOAD + packet(141)
+    fresh = packet(800) + PAYLOAD + packet(801)
     size = 188 * packets_per_read
     for part in (normal, older, fresh):
         for i in range(0, len(part), size):
@@ -44,7 +44,7 @@ def test_discards_immediately_until_pcr_equals_maximum(resv, stream, tmp_path, p
     assert stream.parser.pcr_back == 0
     journal = (tmp_path / "delaybuf.log").read_text()
     assert "discarding PCR overlap" in journal
-    assert "PCR caught up at 140.000s" in journal
+    assert "PCR caught up at 800.000s" in journal
     assert f"discarded={len(older)}B" in journal
 
 
@@ -64,6 +64,18 @@ def test_source_discontinuity_resets_maximum(resv, stream):
     stream.upstream.pass_rewind(normal + packet(120) + PAYLOAD + flagged)
     assert output(stream) == normal + flagged
     assert stream.upstream.rewind.max_pcr == 2
+
+
+def test_jump_just_over_ten_minutes_ends_an_active_discard(resv, stream, tmp_path):
+    resv.REWIND_SKIP = True
+    data = packet(800) + packet(795) + PAYLOAD + packet(199.999) + packet(200.079)
+    stream.upstream.pass_rewind(data)
+    assert output(stream) == packet(800) + packet(800.040) + packet(800.120)
+    assert stream.upstream.rewind.dropped_total == 2 * 188
+    assert stream.upstream.rewind.discard_since is None
+    journal = (tmp_path / "delaybuf.log").read_text()
+    assert "clock reset: back=600.001s exceeds 600s" in journal
+    assert "discard ended: clock reset; discarded=376B" in journal
 
 
 def test_new_connection_does_not_restore_discarded_bytes(resv, stream):

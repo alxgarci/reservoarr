@@ -4,6 +4,8 @@ All notable changes to `reservoarr.py`. Each version's invariants are earned by 
 
 ## [Unreleased]
 
+- **The simple rewind filter preserves incoming TS after backward PCR jumps over 10 minutes.** The filter rebases PCR, PTS and DTS onto the preceding timeline and logs the reset separately from discards. An eligible regression of exactly 600s still uses immediate discard.
+
 - **The simple rewind filter drops below the PCR maximum immediately.** On this branch, `RESV_REWIND_SKIP=1` discards packets until the selected PCR reaches or exceeds the previous maximum. The reference resets on a flagged PCR discontinuity or a new connection. This replaces the hold, cushion threshold, replay duration limit and cooldown for rewinds within one connection. If discarding drains the reservoir, the existing dry exit can end the attempt.
 
 - **Recover MPEG-TS alignment during a rewind hold.** The filter searches up to 376 bytes for three aligned packets and resumes checking PCR progression. It preserves the held bytes until the seam is confirmed. An unverified alignment or clock still releases the whole hold. Clock failures now log both PCR values and their delta.
