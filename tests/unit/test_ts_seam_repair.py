@@ -65,6 +65,56 @@ def test_a_pcr_blip_without_pes_restart_passes_unchanged(resv, monkeypatch):
 def test_repair_is_opt_in(resv):
     packet = _packet(256, 0, 100.0, 100.16, 100.0)
     assert resv.TsSeamRepair().feed(packet) is packet
+    assert resv.TsForwardGapRepair(resv.TsParser()).feed(packet) is packet
+
+
+def test_forward_gap_uses_each_clocks_cutover_and_keeps_ts_bytes(resv, parser, monkeypatch, tmp_path):
+    monkeypatch.setattr(resv, "TS_SEAM_REPAIR", True)
+    video, audio = 256, 257
+    parser.pcr_pid = parser.video.pid = video
+    parser.audio_pids = (audio,)
+    repair = resv.TsForwardGapRepair(parser)
+    before = (_packet(video, 0, 99.3, 100.08, 100.0, 1)
+              + _packet(audio, 0, pts=100.0, marker=2)
+              + _packet(video, 1, 99.38, marker=3))
+    assert repair.feed(before) == before
+
+    # Video crosses first, while audio and PCR still carry old timestamps.
+    old_audio = _packet(audio, 1, pts=100.032, marker=5)
+    old_pcr = _packet(video, 3, 99.46, marker=6)
+    assert repair.feed(_packet(video, 2, pts=114.50, dts=114.42, marker=4) + old_audio) == b""
+    assert repair.feed(old_pcr[:97]) == b""
+    out = repair.feed(old_pcr[97:] + _packet(audio, 2, pts=114.56, marker=7)
+                      + _packet(video, 4, 113.90, marker=8))
+    assert out == (_packet(video, 2, pts=100.12, dts=100.04, marker=4) + old_audio + old_pcr
+                   + _packet(audio, 2, pts=100.18, marker=7)
+                   + _packet(video, 4, 99.52, marker=8))
+    assert "forward clock gap 14.420s" in (tmp_path / "delaybuf.log").read_text()
+
+    # Ordinary reconnects keep the active offset, starting with the first PCR.
+    parser.on_reconnect()
+    repair.on_reconnect()
+    after = (_packet(video, 5, 113.98, 114.58, 114.50, 9)
+             + _packet(audio, 3, pts=114.592, marker=10)
+             + _packet(video, 6, 114.06, marker=11))
+    assert repair.feed(after) == (_packet(video, 5, 99.60, 100.20, 100.12, 9)
+                                  + _packet(audio, 3, pts=100.212, marker=10)
+                                  + _packet(video, 6, 99.68, marker=11))
+
+
+def test_unconfirmed_forward_gap_releases_all_pending_bytes(resv, parser, monkeypatch):
+    monkeypatch.setattr(resv, "TS_SEAM_REPAIR", True)
+    video, audio = 256, 257
+    parser.pcr_pid = parser.video.pid = video
+    parser.audio_pids = (audio,)
+    repair = resv.TsForwardGapRepair(parser)
+    before = (_packet(video, 0, 99.3, 100.08, 100.0)
+              + _packet(audio, 0, pts=100.0) + _packet(video, 1, 99.38))
+    assert repair.feed(before) == before
+    lone_jump = _packet(video, 2, 114.0)
+    assert repair.feed(lone_jump) == b""
+    assert repair.feed(b"", final=True) == lone_jump
+    assert repair.offset == 0
 
 
 def test_short_clock_restart_is_repaired_before_rewind_gate(resv, stream, monkeypatch, tmp_path):

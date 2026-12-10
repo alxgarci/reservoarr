@@ -626,6 +626,131 @@ class TsSeamRepair:
                 self.last_cc[pid] = cc
         return bytes(out)
 
+class TsForwardGapRepair:
+    """Close a large, matching forward clock gap without removing TS bytes."""
+
+    MIN_JUMP = 10 * 90000
+    TOLERANCE = 90000 // 2
+    LOOKAHEAD = 256 * 1024
+    WRAP = 1 << 33
+
+    def __init__(self, parser):
+        self.parser = parser
+        self.offset = 0
+        self.pcr_pid = None
+        self.on_reconnect()
+
+    def on_reconnect(self):
+        self.last = {}
+        self.carry = b""
+        self.synced = False
+
+    @classmethod
+    def _delta(cls, before, after):
+        return (after - before + cls.WRAP // 2) % cls.WRAP - cls.WRAP // 2
+
+    @staticmethod
+    def _timestamps(buf_, i, pcr_pid, tracks):
+        if buf_[i + 1] & 0x80:
+            return None, None, None, None
+        pid = (buf_[i + 1] & 0x1F) << 8 | buf_[i + 2]
+        pcr = packet_pcr(buf_, i) if pid == pcr_pid else None
+        pes = TsSeamRepair._pes(buf_, i) if pid in tracks else None
+        pcr_ticks = round(pcr[1] * 90000) if pcr else None
+        dts_ticks = pes_time(buf_, pes[1]) if pes else None
+        return pid, pcr_ticks, pes, dts_ticks
+
+    def _confirm(self, buf_, start, pcr_pid, tracks, jump):
+        """Find each clock's cutover, since audio and PCR can trail video."""
+        end = min(len(buf_), start + self.LOOKAHEAD)
+        last = self.last.copy()
+        cuts = {}
+        i = start
+        while 0 <= i and i + 188 <= end:
+            if buf_[i] != 0x47:
+                i = ts_sync(buf_, i + 1)
+                continue
+            pid, pcr, _, dts = self._timestamps(buf_, i, pcr_pid, tracks)
+            for key, stamp in ((None, pcr), (pid, dts)):
+                if stamp is None:
+                    continue
+                delta = self._delta(last[key], stamp)
+                last[key] = stamp
+                if key in cuts:
+                    if delta < -self.TOLERANCE:
+                        return {}, 0
+                    continue
+                if delta >= self.MIN_JUMP:
+                    if abs(delta - jump) > self.TOLERANCE:
+                        return {}, 0
+                    cuts[key] = (i, delta)
+            if len(cuts) == len(tracks) + 1:
+                jumps = [delta for _, delta in cuts.values()]
+                if max(jumps) - min(jumps) <= self.TOLERANCE:
+                    return {key: at for key, (at, _) in cuts.items()}, min(jumps) - 3600
+                return {}, 0
+            i += 188
+        return {}, 0 if len(buf_) >= start + self.LOOKAHEAD else None
+
+    def feed(self, data, final=False):
+        if not TS_SEAM_REPAIR:
+            return data
+        buf_ = bytearray(self.carry + data)
+        if self.parser.pcr_pid is not None and self.parser.pcr_pid != self.pcr_pid:
+            self.pcr_pid = self.parser.pcr_pid
+            self.last.pop(None, None)
+        pcr_pid = self.pcr_pid
+        video = self.parser.video.pid
+        tracks = set(self.parser.audio_pids)
+        if video is not None:
+            tracks.add(video)
+        ready = video is not None and (tracks | {None}) <= self.last.keys()
+        i = 0 if self.synced else ts_sync(buf_, 0)
+        processed = 0
+        cuts = {}
+        before = self.offset
+        while 0 <= i and i + 188 <= len(buf_):
+            self.synced = buf_[i] == 0x47
+            if not self.synced:
+                i = ts_sync(buf_, i + 1)
+                continue
+            pid, pcr, pes, dts = self._timestamps(buf_, i, pcr_pid, tracks)
+            if not cuts and ready and not final and (pcr is not None or dts is not None):
+                jump = max(self._delta(self.last[key], stamp)
+                           for key, stamp in ((None, pcr), (pid, dts)) if stamp is not None)
+                if jump >= self.MIN_JUMP:
+                    cuts, shift = self._confirm(buf_, i, pcr_pid, tracks, jump)
+                    if shift is None:
+                        break
+                    if shift:
+                        before = self.offset
+                        self.offset -= shift
+                        last_cut = max(cuts.values())
+                        log(f"TS seam repair: forward clock gap {jump / 90000:.3f}s; "
+                            f"rebasing PCR/PTS/DTS by -{shift / 90000:.3f}s; preserving all packets",
+                            stderr=False)
+            # Apply the same shift to all clocks, beginning at their own cutovers.
+            if pcr is not None:
+                pcr_offset = before if None in cuts and i < cuts[None] else self.offset
+                if pcr_offset:
+                    TsSeamRepair.shift_timestamps(buf_, i, pcr_offset, True, None)
+                self.last[None] = pcr
+            if dts is not None:
+                pes_offset = before if pid in cuts and i < cuts[pid] else self.offset
+                if pes_offset:
+                    TsSeamRepair.shift_timestamps(buf_, i, pes_offset, False, pes)
+                self.last[pid] = dts
+            if cuts and i >= last_cut:
+                cuts.clear()
+            i += 188
+            processed = i
+        # Preserve corrupt and partial bytes too. Keep only the sync search
+        # suffix, or the bounded window starting at an unconfirmed cutover.
+        end = len(buf_) if final else i if i >= 0 else max(processed, len(buf_) - 376)
+        self.carry = bytes(buf_[end:])
+        return bytes(buf_[:end])
+
+
 class TsParser:
     """Observes the ingest byte stream at TS-packet level. Two jobs:
 
@@ -1405,6 +1530,7 @@ class Upstream:
         self.replay = ReplaySkip(parser, reservoir)
         self.rewind = RewindSkip()
         self.seam_repair = TsSeamRepair()
+        self.forward_repair = TsForwardGapRepair(parser)
         self.lock = threading.Lock()                                  # guards the request fields below
         self.force = threading.Event()                                # a reconnect has been requested
         self.flush_pending = False                                    # sticky flush request: set by a flush caller, cleared by the fetcher after it flushes
@@ -1529,8 +1655,10 @@ class Upstream:
                 with self.lock:
                     self.response = r
                 self.replay.arm(allowed=not flushed,
-                                timestamp_offset=self.seam_repair.offset + self.rewind.clock_offset)
+                                timestamp_offset=(self.seam_repair.offset + self.rewind.clock_offset
+                                                  + self.forward_repair.offset))
                 self.rewind.on_reconnect(announce=True)
+                self.forward_repair.on_reconnect()
                 self.parser.on_reconnect()
                 log(f"upstream connected edge={edge_of(r.geturl())}")
                 if not first:
@@ -1545,6 +1673,7 @@ class Upstream:
                 held = self.replay.release_held()
                 if held:
                     self.pass_rewind(held)
+                self.finish_seam_repair()
             self.rewind.finish_discard("connection ended")
             if self.arrived_total == 0:
                 tries_without_data += 1
@@ -1631,6 +1760,13 @@ class Upstream:
     def pass_rewind(self, d):
         d = self.seam_repair.feed(d)
         d = self.rewind.feed(d)
+        if d:
+            d = self.forward_repair.feed(d)
+        if d:
+            self.ingest(d)
+
+    def finish_seam_repair(self):
+        d = self.forward_repair.feed(b"", final=True)
         if d:
             self.ingest(d)
 

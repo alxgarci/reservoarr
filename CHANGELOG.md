@@ -4,6 +4,8 @@ All notable changes to `reservoarr.py`. Each version's invariants are earned by 
 
 ## [Unreleased]
 
+- **TS seam repair closes confirmed forward clock gaps.** `RESV_TS_SEAM_REPAIR=1` now applies a shared shift when PCR, video and audio jump forward together. Each clock switches at its own packet, keeping interleaved audio and video in order and preserving all input bytes. This prevents repeated FFmpeg offset corrections at those seams.
+
 - **The periodic rewind telemetry now reports only `rewind_pcr_dropped`.** It counts discarded PCR packets on the reference PID across reconnects within a process. Event logs still show discarded bytes and clock resets.
 
 - **The simple rewind filter preserves incoming TS after backward PCR jumps over 10 minutes.** The filter rebases PCR, PTS and DTS onto the preceding timeline and logs the reset separately from discards. An eligible regression of exactly 600s still uses immediate discard.
